@@ -291,8 +291,8 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
     }
 
     /**
-     * Returns the explicit local bind address override, or {@code null} to bind to {@link
-     * #getHost()} (the default).
+     * Returns the explicit local bind address override, or {@code null} or an empty string to bind
+     * to {@link #getHost()} (the default).
      *
      * @see #setBindAddress(String)
      */
