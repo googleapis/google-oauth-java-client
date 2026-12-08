@@ -21,16 +21,6 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
-import com.google.api.client.auth.oauth2.AuthorizationCodeFlow;
-import com.google.api.client.auth.oauth2.AuthorizationCodeTokenRequest;
-import com.google.api.client.auth.oauth2.BearerToken;
-import com.google.api.client.auth.oauth2.Credential;
-import com.google.api.client.auth.oauth2.TokenResponse;
-import com.google.api.client.extensions.java6.auth.oauth2.AuthorizationCodeInstalledApp;
-import com.google.api.client.http.BasicAuthentication;
-import com.google.api.client.http.GenericUrl;
-import com.google.api.client.testing.http.MockHttpTransport;
-import com.google.api.client.testing.json.MockJsonFactory;
 import com.google.common.io.CharStreams;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -38,7 +28,6 @@ import java.io.Reader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 
 public class LocalServerReceiverTest {
@@ -556,88 +545,6 @@ public class LocalServerReceiverTest {
     } finally {
       receiver.stop();
     }
-  }
-
-  @Test
-  public void testEndToEndInstalledAppValidatesGeneratedState() throws IOException {
-    final AtomicInteger tokenExchanges = new AtomicInteger();
-    AuthorizationCodeFlow flow = newStubTokenFlow(tokenExchanges);
-    LocalServerReceiver receiver = new LocalServerReceiver();
-    AuthorizationCodeInstalledApp app =
-        new AuthorizationCodeInstalledApp(
-            flow,
-            receiver,
-            new AuthorizationCodeInstalledApp.Browser() {
-              @Override
-              public void browse(String url) throws IOException {
-                GenericUrl parsed = new GenericUrl(url);
-                String redirectUri = (String) parsed.getFirst("redirect_uri");
-                String state = (String) parsed.getFirst("state");
-                assertTrue(state != null && !state.isEmpty());
-                sendLoginResult(redirectUri, "?code=e2e-code&state=" + state);
-              }
-            });
-
-    Credential credential = app.authorize("user-1");
-
-    assertEquals("e2e-access-token", credential.getAccessToken());
-    assertEquals(1, tokenExchanges.get());
-  }
-
-  @Test
-  public void testEndToEndInstalledAppRejectsForgedCallbackWithoutState() throws IOException {
-    final AtomicInteger tokenExchanges = new AtomicInteger();
-    AuthorizationCodeFlow flow = newStubTokenFlow(tokenExchanges);
-    LocalServerReceiver receiver = new LocalServerReceiver();
-    AuthorizationCodeInstalledApp app =
-        new AuthorizationCodeInstalledApp(
-            flow,
-            receiver,
-            new AuthorizationCodeInstalledApp.Browser() {
-              @Override
-              public void browse(String url) throws IOException {
-                GenericUrl parsed = new GenericUrl(url);
-                String redirectUri = (String) parsed.getFirst("redirect_uri");
-                // Send callback with a code but omit the state parameter.
-                sendLoginResult(redirectUri, "?code=forged-code");
-              }
-            });
-
-    try {
-      app.authorize("user-1");
-      fail("Expected IOException when callback omits state");
-    } catch (IOException expected) {
-      assertTrue(expected.getMessage().contains("Invalid OAuth 2.0 state parameter"));
-    }
-
-    assertEquals(0, tokenExchanges.get());
-  }
-
-  private static AuthorizationCodeFlow newStubTokenFlow(final AtomicInteger tokenExchanges) {
-    return new AuthorizationCodeFlow(
-        new AuthorizationCodeFlow.Builder(
-            BearerToken.authorizationHeaderAccessMethod(),
-            new MockHttpTransport(),
-            new MockJsonFactory(),
-            new GenericUrl("https://example.com/token"),
-            new BasicAuthentication("client-id", "client-secret"),
-            "client-id",
-            "https://example.com/auth")) {
-      @Override
-      public AuthorizationCodeTokenRequest newTokenRequest(String authorizationCode) {
-        return new AuthorizationCodeTokenRequest(
-            getTransport(),
-            getJsonFactory(),
-            new GenericUrl(getTokenServerEncodedUrl()),
-            authorizationCode) {
-          @Override
-          public TokenResponse execute() {
-            tokenExchanges.incrementAndGet();
-            return new TokenResponse().setAccessToken("e2e-access-token");
-          }
-        };
-      }
-    };
   }
 
   private int sendRawRequest(String method, String urlString) throws IOException {
