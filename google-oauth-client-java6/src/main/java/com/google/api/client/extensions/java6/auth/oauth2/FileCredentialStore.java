@@ -28,6 +28,13 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.EnumSet;
+import java.util.Set;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Logger;
@@ -35,6 +42,11 @@ import java.util.logging.Logger;
 /**
  * {@link Beta} <br>
  * Thread-safe file implementation of a credential store.
+ *
+ * <p>On POSIX filesystems, newly created credential files are created atomically with owner-only
+ * ({@code rw-------}) permissions, and pre-existing credential files are restricted to owner-only
+ * permissions before loading. On non-POSIX filesystems, permissions fall back to {@link
+ * File#setReadable}, {@link File#setWritable}, and {@link File#setExecutable}.
  *
  * @since 1.11
  * @author Rafael Naufal
@@ -62,7 +74,17 @@ public class FileCredentialStore implements CredentialStore {
 
   private static final boolean IS_WINDOWS = File.separatorChar == '\\';
 
+  private static final Set<PosixFilePermission> OWNER_READ_WRITE =
+      EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
+
   /**
+   * Creates or opens a file-backed credential store.
+   *
+   * <p>On POSIX filesystems, new files are created atomically with owner-only ({@code rw-------})
+   * permissions and existing files are restricted to owner-only permissions before reading. On
+   * non-POSIX filesystems, permissions fall back to {@link File#setReadable}, {@link
+   * File#setWritable}, and {@link File#setExecutable}.
+   *
    * @param file File to store user credentials
    * @param jsonFactory JSON factory to serialize user credentials
    * @throws IOException
@@ -79,23 +101,55 @@ public class FileCredentialStore implements CredentialStore {
     if (isSymbolicLink(file)) {
       throw new IOException("unable to use a symbolic link: " + file);
     }
-    // create new file (if necessary)
-    if (!file.createNewFile()) {
+    // create new file atomically with owner-only permissions on POSIX (if necessary)
+    Path path = file.toPath();
+    if (!createFileWithOwnerOnlyPermissions(path)) {
+      // Re-check symbolic link in case one was swapped in before createFile failed.
+      if (isSymbolicLink(file) || Files.isSymbolicLink(path)) {
+        throw new IOException("unable to use a symbolic link: " + file);
+      }
+      setExistingFilePermissionsToOwnerOnly(path);
       // load credentials from existing file
       loadCredentials(file);
     } else {
-      // disable access by other users if O/S allows it
-      if (!file.setReadable(false, false)
-          || !file.setWritable(false, false)
-          || !file.setExecutable(false, false)) {
-        LOGGER.warning("unable to change file permissions for everybody: " + file);
-      }
-      // set file permissions to readable and writable by user
-      if (!file.setReadable(true) || !file.setWritable(true)) {
-        throw new IOException("unable to set file permissions: " + file);
-      }
       // save the credentials to create a new file
       save();
+    }
+  }
+
+  private boolean createFileWithOwnerOnlyPermissions(Path path) throws IOException {
+    boolean isPosix = path.getFileSystem().supportedFileAttributeViews().contains("posix");
+    try {
+      if (isPosix) {
+        Files.createFile(path, PosixFilePermissions.asFileAttribute(OWNER_READ_WRITE));
+      } else {
+        Files.createFile(path);
+        setLegacyOwnerOnlyPermissions(path.toFile());
+      }
+      return true;
+    } catch (FileAlreadyExistsException e) {
+      return false;
+    }
+  }
+
+  private void setExistingFilePermissionsToOwnerOnly(Path path) throws IOException {
+    if (path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+      Files.setPosixFilePermissions(path, OWNER_READ_WRITE);
+    } else {
+      setLegacyOwnerOnlyPermissions(path.toFile());
+    }
+  }
+
+  private void setLegacyOwnerOnlyPermissions(File target) throws IOException {
+    // disable access by other users if O/S allows it
+    if (!target.setReadable(false, false)
+        || !target.setWritable(false, false)
+        || !target.setExecutable(false, false)) {
+      LOGGER.warning("unable to change file permissions for everybody: " + target);
+    }
+    // set file permissions to readable and writable by user
+    if (!target.setReadable(true) || !target.setWritable(true)) {
+      throw new IOException("unable to set file permissions: " + target);
     }
   }
 

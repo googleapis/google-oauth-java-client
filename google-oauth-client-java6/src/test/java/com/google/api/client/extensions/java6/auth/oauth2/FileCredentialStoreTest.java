@@ -38,6 +38,12 @@ import com.google.common.io.Files;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.FileSystems;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.EnumSet;
+import java.util.Set;
 import junit.framework.TestCase;
 
 /**
@@ -120,6 +126,58 @@ public class FileCredentialStoreTest extends TestCase {
   public void testDeleteCredentials() throws Exception {
     FileCredentialStore store = new FileCredentialStore(createTempFile(), JSON_FACTORY);
     store.delete(USER_ID, createCredential());
+  }
+
+  public void testNewFileHasOwnerOnlyPermissions() throws Exception {
+    if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      return;
+    }
+    File tempDir = Files.createTempDir();
+    tempDir.deleteOnExit();
+    File file = new File(tempDir, "new-credentials.json");
+    file.deleteOnExit();
+
+    new FileCredentialStore(file, JSON_FACTORY);
+
+    Set<PosixFilePermission> permissions =
+        java.nio.file.Files.getPosixFilePermissions(file.toPath());
+    assertEquals(
+        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE), permissions);
+  }
+
+  public void testExistingFilePermissionsAreTightened() throws Exception {
+    if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      return;
+    }
+    File file = createTempFile();
+    java.nio.file.Files.setPosixFilePermissions(
+        file.toPath(), PosixFilePermissions.fromString("rw-rw-rw-"));
+
+    new FileCredentialStore(file, JSON_FACTORY);
+
+    Set<PosixFilePermission> permissions =
+        java.nio.file.Files.getPosixFilePermissions(file.toPath());
+    assertEquals(
+        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE), permissions);
+  }
+
+  public void testSymbolicLinkRejected() throws Exception {
+    if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      return;
+    }
+    File target = createTempFile();
+    File tempDir = Files.createTempDir();
+    tempDir.deleteOnExit();
+    Path link = new File(tempDir, "link-credentials.json").toPath();
+    java.nio.file.Files.createSymbolicLink(link, target.toPath());
+    link.toFile().deleteOnExit();
+
+    try {
+      new FileCredentialStore(link.toFile(), JSON_FACTORY);
+      fail("expected IOException for symbolic link");
+    } catch (IOException expected) {
+      // expected
+    }
   }
 
   private Credential createCredential() {
