@@ -14,10 +14,13 @@
 
 package com.google.api.client.extensions.jetty.auth.oauth2;
 
+import static java.net.HttpURLConnection.HTTP_BAD_METHOD;
+import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
 import static java.net.HttpURLConnection.HTTP_MOVED_TEMP;
+import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 import static java.net.HttpURLConnection.HTTP_OK;
 
-import com.google.api.client.extensions.java6.auth.oauth2.VerificationCodeReceiver;
+import com.google.api.client.extensions.java6.auth.oauth2.StateAwareVerificationCodeReceiver;
 import com.google.api.client.util.Throwables;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpContext;
@@ -27,9 +30,12 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
+import java.io.UnsupportedEncodingException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
@@ -43,11 +49,14 @@ import java.util.concurrent.Semaphore;
  * @author Yaniv Inbar
  * @since 1.11
  */
-public final class LocalServerReceiver implements VerificationCodeReceiver {
+public final class LocalServerReceiver implements StateAwareVerificationCodeReceiver {
 
   private static final String LOCALHOST = "localhost";
 
   private static final String CALLBACK_PATH = "/Callback";
+
+  /** Guards server lifecycle and callback result fields across the HTTP handler and caller. */
+  private final Object lock = new Object();
 
   /** Server or {@code null} before {@link #getRedirectUri()}. */
   private HttpServer server;
@@ -57,6 +66,15 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
 
   /** Error code or {@code null} for none. */
   String error;
+
+  /** State parameter received in the OAuth callback or {@code null} for none. */
+  String state;
+
+  /** Whether an OAuth callback carrying {@code code} or {@code error} has been latched. */
+  private boolean callbackReceived;
+
+  /** Whether {@link #stop()} has been called for the current server lifecycle. */
+  private boolean stopped;
 
   /** To block until receiving an authorization response or stop() is called. */
   final Semaphore waitUnlessSignaled = new Semaphore(0 /* initially zero permit */);
@@ -123,19 +141,46 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
 
   @Override
   public String getRedirectUri() throws IOException {
+    int configuredPort;
+    synchronized (lock) {
+      // Reset callback state and drain leftover permits so a receiver instance can be safely
+      // reused across multiple authorization attempts.
+      code = null;
+      error = null;
+      state = null;
+      callbackReceived = false;
+      stopped = false;
+      waitUnlessSignaled.drainPermits();
+      configuredPort = port;
+    }
 
-    server = HttpServer.create(new InetSocketAddress(port != -1 ? port : findOpenPort()), 0);
-    HttpContext context = server.createContext(callbackPath, new CallbackHandler());
-    server.setExecutor(null);
+    HttpServer startedServer =
+        HttpServer.create(
+            new InetSocketAddress(configuredPort != -1 ? configuredPort : findOpenPort()), 0);
+    HttpContext context = startedServer.createContext(callbackPath, new CallbackHandler());
+    startedServer.setExecutor(null);
 
+    int boundPort;
     try {
-      server.start();
-      port = server.getAddress().getPort();
+      startedServer.start();
+      boundPort = startedServer.getAddress().getPort();
     } catch (Exception e) {
       Throwables.propagateIfPossible(e);
       throw new IOException(e);
     }
-    return "http://" + this.getHost() + ":" + port + callbackPath;
+
+    boolean alreadyStopped;
+    synchronized (lock) {
+      port = boundPort;
+      alreadyStopped = stopped;
+      if (!alreadyStopped) {
+        server = startedServer;
+      }
+    }
+    if (alreadyStopped) {
+      startedServer.stop(0);
+    }
+    return "http://" + this.getHost() + ":" + boundPort + callbackPath;
   }
 
   /*
@@ -152,7 +197,10 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
 
   /**
    * Blocks until the server receives a login result, or the server is stopped by {@link #stop()},
-   * to return an authorization code.
+   * to return an authorization code without validating the OAuth 2.0 {@code state} parameter.
+   *
+   * <p>Prefer {@link #waitForCode(String)} whenever a {@code state} parameter was included in the
+   * authorization request.
    *
    * @return authorization code if login succeeds; may return {@code null} if the server is stopped
    *     by {@link #stop()}
@@ -161,24 +209,88 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
    */
   @Override
   public String waitForCode() throws IOException {
-    waitUnlessSignaled.acquireUninterruptibly();
-    if (error != null) {
-      throw new IOException("User authorization failed (" + error + ")");
+    CallbackResult result = waitForCallbackResult();
+    if (result.error != null) {
+      throw new IOException("User authorization failed (" + result.error + ")");
     }
-    return code;
+    return result.code;
+  }
+
+  /**
+   * Blocks until the server receives an OAuth callback or {@link #stop()} is called, validates that
+   * the callback {@code state} parameter matches {@code expectedState} in constant time, and
+   * returns the authorization code.
+   *
+   * <p>The {@code state} parameter is validated before checking {@code error} or returning {@code
+   * code}, ensuring callbacks with a missing or mismatched {@code state} cannot inject error
+   * messages or authorization codes.
+   *
+   * @param expectedState non-null, non-empty expected OAuth 2.0 {@code state} parameter value
+   * @return authorization code received from the authorization server
+   * @throws IOException if {@code expectedState} is null or empty, the receiver is stopped before a
+   *     callback arrives, the callback {@code state} is missing or does not match {@code
+   *     expectedState}, the authorization server returned an error, or no authorization code was
+   *     present
+   */
+  @Override
+  public String waitForCode(String expectedState) throws IOException {
+    if (expectedState == null || expectedState.isEmpty()) {
+      throw new IOException("Invalid OAuth 2.0 state parameter");
+    }
+    CallbackResult result = waitForCallbackResult();
+    if (!result.callbackReceived) {
+      throw new IOException("Verification code receiver stopped");
+    }
+    // Validate state in constant time before inspecting error or code so unauthenticated callbacks
+    // cannot inject error messages or authorization codes.
+    if (result.state == null
+        || !MessageDigest.isEqual(
+            expectedState.getBytes(StandardCharsets.UTF_8),
+            result.state.getBytes(StandardCharsets.UTF_8))) {
+      throw new IOException("Invalid OAuth 2.0 state parameter");
+    }
+    if (result.error != null) {
+      throw new IOException("User authorization failed (" + result.error + ")");
+    }
+    if (result.code == null || result.code.isEmpty()) {
+      throw new IOException("Missing authorization code");
+    }
+    return result.code;
+  }
+
+  private CallbackResult waitForCallbackResult() {
+    waitUnlessSignaled.acquireUninterruptibly();
+    // Snapshot all callback fields atomically under lock so the state check and returned code
+    // always belong to the exact same latched HTTP request.
+    synchronized (lock) {
+      return new CallbackResult(callbackReceived, code, error, state);
+    }
   }
 
   @Override
   public void stop() throws IOException {
-    waitUnlessSignaled.release();
-    if (server != null) {
+    HttpServer serverToStop;
+    synchronized (lock) {
+      serverToStop = server;
+      server = null;
+      // Release at most one permit when stopping before a callback arrives so repeated stop()
+      // calls remain idempotent and do not leave spare permits behind.
+      if (!callbackReceived && !stopped) {
+        stopped = true;
+        waitUnlessSignaled.release();
+      } else {
+        stopped = true;
+      }
+    }
+    // Stop the HTTP server outside lock to avoid deadlocking with an in-flight CallbackHandler
+    // waiting to acquire lock.
+    if (serverToStop != null) {
       try {
-        server.stop(0);
+        serverToStop.stop(0);
       } catch (Exception e) {
         Throwables.propagateIfPossible(e);
         throw new IOException(e);
       }
-      server = null;
     }
   }
 
@@ -191,7 +303,9 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
    * Returns the port to use or {@code -1} to select an unused port in {@link #getRedirectUri()}.
    */
   public int getPort() {
-    return port;
+    synchronized (lock) {
+      return port;
+    }
   }
 
   /** Returns callback path used in redirect_uri. */
@@ -263,6 +377,21 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
     }
   }
 
+  /** Immutable snapshot of a latched OAuth callback result. */
+  private static final class CallbackResult {
+    final boolean callbackReceived;
+    final String code;
+    final String error;
+    final String state;
+
+    CallbackResult(boolean callbackReceived, String code, String error, String state) {
+      this.callbackReceived = callbackReceived;
+      this.code = code;
+      this.error = error;
+      this.state = state;
+    }
+  }
+
   /**
    * HttpServer handler that takes the verifier token passed over from the OAuth provider and
    * stashes it where {@link #waitForCode} will find it.
@@ -271,47 +400,110 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
 
     @Override
     public void handle(HttpExchange httpExchange) throws IOException {
-
-      if (!callbackPath.equals(httpExchange.getRequestURI().getPath())) {
-        return;
-      }
-
-      StringBuilder body = new StringBuilder();
-
       try {
-        Map<String, String> parms = this.queryToMap(httpExchange.getRequestURI().getQuery());
-        error = parms.get("error");
-        code = parms.get("code");
-
-        Headers respHeaders = httpExchange.getResponseHeaders();
-        if (error == null && successLandingPageUrl != null) {
-          respHeaders.add("Location", successLandingPageUrl);
-          httpExchange.sendResponseHeaders(HTTP_MOVED_TEMP, -1);
-        } else if (error != null && failureLandingPageUrl != null) {
-          respHeaders.add("Location", failureLandingPageUrl);
-          httpExchange.sendResponseHeaders(HTTP_MOVED_TEMP, -1);
-        } else {
-          writeLandingHtml(httpExchange, respHeaders);
+        if (!callbackPath.equals(httpExchange.getRequestURI().getPath())) {
+          httpExchange.sendResponseHeaders(HTTP_NOT_FOUND, -1);
+          return;
         }
-        httpExchange.close();
+
+        // Only accept GET requests so stray browser OPTIONS/HEAD/POST probes cannot abort an
+        // in-progress authorization flow.
+        if (!"GET".equalsIgnoreCase(httpExchange.getRequestMethod())) {
+          httpExchange.sendResponseHeaders(HTTP_BAD_METHOD, -1);
+          return;
+        }
+
+        Map<String, String> parms;
+        try {
+          // Parse the raw query string so percent-encoded delimiters (such as %26 or %3D) inside
+          // parameter values are decoded after splitting on '&' and '='.
+          parms = queryToMap(httpExchange.getRequestURI().getRawQuery());
+        } catch (IllegalArgumentException e) {
+          httpExchange.sendResponseHeaders(HTTP_BAD_REQUEST, -1);
+          return;
+        }
+
+        String callbackError = parms.get("error");
+        String callbackCode = parms.get("code");
+        String callbackState = parms.get("state");
+
+        // Ignore bare requests to callbackPath that carry neither code nor error (for example,
+        // browser prefetches or connectivity checks) without latching or unblocking waitForCode.
+        if (callbackCode == null && callbackError == null) {
+          writeLandingHtml(httpExchange, httpExchange.getResponseHeaders());
+          return;
+        }
+
+        // Latch only the first OAuth callback so subsequent requests cannot overwrite the paired
+        // code, error, and state fields before waitForCode reads them.
+        boolean latched = false;
+        synchronized (lock) {
+          if (!callbackReceived && !stopped) {
+            error = callbackError;
+            code = callbackCode;
+            state = callbackState;
+            callbackReceived = true;
+            latched = true;
+          }
+        }
+
+        try {
+          Headers respHeaders = httpExchange.getResponseHeaders();
+          if (callbackError == null && successLandingPageUrl != null) {
+            respHeaders.add("Location", successLandingPageUrl);
+            httpExchange.sendResponseHeaders(HTTP_MOVED_TEMP, -1);
+          } else if (callbackError != null && failureLandingPageUrl != null) {
+            respHeaders.add("Location", failureLandingPageUrl);
+            httpExchange.sendResponseHeaders(HTTP_MOVED_TEMP, -1);
+          } else {
+            writeLandingHtml(httpExchange, respHeaders);
+          }
+        } finally {
+          if (latched) {
+            waitUnlessSignaled.release();
+          }
+        }
       } finally {
-        waitUnlessSignaled.release();
+        httpExchange.close();
       }
     }
 
-    private Map<String, String> queryToMap(String query) {
+    private Map<String, String> queryToMap(String rawQuery) {
       Map<String, String> result = new HashMap<String, String>();
-      if (query != null) {
-        for (String param : query.split("&")) {
-          String pair[] = param.split("=");
-          if (pair.length > 1) {
-            result.put(pair[0], pair[1]);
-          } else {
-            result.put(pair[0], "");
+      if (rawQuery != null && !rawQuery.isEmpty()) {
+        for (String param : rawQuery.split("&")) {
+          if (param.isEmpty()) {
+            continue;
           }
+          int equalsIndex = param.indexOf('=');
+          String key;
+          String value;
+          if (equalsIndex >= 0) {
+            key = decodeQueryComponent(param.substring(0, equalsIndex));
+            value = decodeQueryComponent(param.substring(equalsIndex + 1));
+          } else {
+            key = decodeQueryComponent(param);
+            value = "";
+          }
+          // Reject duplicate OAuth response parameters per RFC 6749 section 3.1 so ambiguous
+          // callbacks cannot pick a different parameter occurrence than expected.
+          if (("code".equals(key) || "error".equals(key) || "state".equals(key))
+              && result.containsKey(key)) {
+            throw new IllegalArgumentException("Duplicate OAuth 2.0 parameter: " + key);
+          }
+          result.put(key, value);
         }
       }
       return result;
+    }
+
+    private String decodeQueryComponent(String component) {
+      try {
+        // Use the Charset-name overload for Java 7 binary compatibility.
+        return URLDecoder.decode(component, StandardCharsets.UTF_8.name());
+      } catch (UnsupportedEncodingException e) {
+        throw new AssertionError("UTF-8 must be supported", e);
+      }
     }
 
     private void writeLandingHtml(HttpExchange exchange, Headers headers) throws IOException {
