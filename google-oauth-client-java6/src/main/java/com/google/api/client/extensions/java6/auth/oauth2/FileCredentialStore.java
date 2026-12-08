@@ -43,16 +43,37 @@ import java.util.logging.Logger;
  * {@link Beta} <br>
  * Thread-safe file implementation of a credential store.
  *
- * <p>On POSIX filesystems, newly created credential files are created atomically with owner-only
- * ({@code rw-------}) permissions, and pre-existing credential files are restricted to owner-only
- * permissions before loading. On non-POSIX filesystems, permissions fall back to {@link
- * File#setReadable}, {@link File#setWritable}, and {@link File#setExecutable}.
+ * <p>This class is deprecated. Prefer {@link com.google.api.client.util.store.FileDataStoreFactory}
+ * (from the {@code com.google.http-client:google-http-client} library in the {@code
+ * googleapis/google-http-java-client} repository) together with {@link StoredCredential}. Existing
+ * credential files can be migrated using {@link #migrateTo(FileDataStoreFactory)} or {@link
+ * #migrateTo(DataStore)}.
+ *
+ * <p>File permission behavior depends on the underlying filesystem:
+ *
+ * <ul>
+ *   <li>On POSIX filesystems (Linux, macOS, and other Unix systems whose filesystem supports the
+ *       {@code "posix"} file attribute view), newly created credential files are created atomically
+ *       with owner-only ({@code rw-------}) permissions, and pre-existing files are restricted to
+ *       owner-only permissions before loading.
+ *   <li>On non-POSIX filesystems (such as Windows NTFS or FAT32), POSIX attributes are unavailable.
+ *       This class falls back to creating the file first and then calling {@link File#setReadable},
+ *       {@link File#setWritable}, and {@link File#setExecutable}. Those {@link File} calls are not
+ *       atomic and do not configure Windows NTFS ACLs, so permissions may remain broader than
+ *       owner-only on Windows or other non-POSIX filesystems. Callers that require owner-only
+ *       enforcement on Windows should migrate to {@link
+ *       com.google.api.client.util.store.FileDataStoreFactory} in {@code
+ *       com.google.http-client:google-http-client}, which explicitly sets Windows NTFS ACLs.
+ * </ul>
  *
  * @since 1.11
  * @author Rafael Naufal
- * @deprecated (to be removed in the future) Use {@link FileDataStoreFactory} with {@link
- *     StoredCredential} instead, optionally using {@link #migrateTo(FileDataStoreFactory)} or
- *     {@link #migrateTo(DataStore)} to migrating an existing {@link FileCredentialStore}.
+ * @deprecated (to be removed in the future) Use {@link
+ *     com.google.api.client.util.store.FileDataStoreFactory} (provided by {@code
+ *     com.google.http-client:google-http-client} in {@code googleapis/google-http-java-client})
+ *     with {@link StoredCredential} instead, optionally calling {@link
+ *     #migrateTo(FileDataStoreFactory)} or {@link #migrateTo(DataStore)} to migrate an existing
+ *     {@link FileCredentialStore}.
  */
 @Deprecated
 @Beta
@@ -74,6 +95,7 @@ public class FileCredentialStore implements CredentialStore {
 
   private static final boolean IS_WINDOWS = File.separatorChar == '\\';
 
+  /** Owner-only POSIX permissions ({@code rw-------}, mode {@code 0600}) for credential files. */
   private static final Set<PosixFilePermission> OWNER_READ_WRITE =
       EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
 
@@ -81,9 +103,12 @@ public class FileCredentialStore implements CredentialStore {
    * Creates or opens a file-backed credential store.
    *
    * <p>On POSIX filesystems, new files are created atomically with owner-only ({@code rw-------})
-   * permissions and existing files are restricted to owner-only permissions before reading. On
-   * non-POSIX filesystems, permissions fall back to {@link File#setReadable}, {@link
-   * File#setWritable}, and {@link File#setExecutable}.
+   * permissions, and pre-existing files are restricted to owner-only permissions before reading. On
+   * non-POSIX filesystems (such as Windows), this constructor falls back to {@link
+   * File#setReadable}, {@link File#setWritable}, and {@link File#setExecutable}, which are not
+   * atomic and do not configure Windows NTFS ACLs. Migrate to {@link
+   * com.google.api.client.util.store.FileDataStoreFactory} in {@code
+   * com.google.http-client:google-http-client} for Windows NTFS ACL support.
    *
    * @param file File to store user credentials
    * @param jsonFactory JSON factory to serialize user credentials
@@ -101,37 +126,60 @@ public class FileCredentialStore implements CredentialStore {
     if (isSymbolicLink(file)) {
       throw new IOException("unable to use a symbolic link: " + file);
     }
-    // create new file atomically with owner-only permissions on POSIX (if necessary)
+    // Attempt to create the file first rather than checking existence separately. On POSIX
+    // filesystems this creates a new file with 0600 permissions in one step.
     Path path = file.toPath();
     if (!createFileWithOwnerOnlyPermissions(path)) {
-      // Re-check symbolic link in case one was swapped in before createFile failed.
+      // File already existed. Re-check symbolic links (including broken symlinks via
+      // Files.isSymbolicLink) in case a symlink appeared before createFile ran.
       if (isSymbolicLink(file) || Files.isSymbolicLink(path)) {
         throw new IOException("unable to use a symbolic link: " + file);
       }
+      // Restrict pre-existing files (for example, created by older versions with broader
+      // permissions) to owner-only before loading credentials from them.
       setExistingFilePermissionsToOwnerOnly(path);
       // load credentials from existing file
       loadCredentials(file);
     } else {
-      // save the credentials to create a new file
+      // Initialize the newly created empty file with an empty JSON credential store.
       save();
     }
   }
 
+  /**
+   * Creates the credential file if it does not already exist, applying owner-only permissions at
+   * creation time on POSIX filesystems.
+   *
+   * @return {@code true} if a new file was created, or {@code false} if the path already existed
+   */
   private boolean createFileWithOwnerOnlyPermissions(Path path) throws IOException {
+    // Query the filesystem capability rather than checking OS names so non-POSIX mounts (for
+    // example FAT32 or custom FileSystem providers) are handled cleanly alongside Windows.
     boolean isPosix = path.getFileSystem().supportedFileAttributeViews().contains("posix");
     try {
       if (isPosix) {
+        // Passing POSIX attributes to Files.createFile sets mode 0600 atomically in the open()
+        // call, avoiding a window where the new file inherits the broader default umask.
         Files.createFile(path, PosixFilePermissions.asFileAttribute(OWNER_READ_WRITE));
       } else {
+        // Non-POSIX filesystems (such as Windows NTFS or FAT32) throw
+        // UnsupportedOperationException if POSIX file attributes are passed to createFile.
+        // Fall back to creating the file and applying best-effort java.io.File permission flags.
         Files.createFile(path);
         setLegacyOwnerOnlyPermissions(path.toFile());
       }
       return true;
     } catch (FileAlreadyExistsException e) {
+      // Files.createFile fails atomically when the path already exists (including symlinks),
+      // signaling the constructor to validate and load the existing file instead.
       return false;
     }
   }
 
+  /**
+   * Tightens permissions on a pre-existing credential file to owner-only on POSIX filesystems, or
+   * falls back to legacy {@link File} permission methods on non-POSIX filesystems.
+   */
   private void setExistingFilePermissionsToOwnerOnly(Path path) throws IOException {
     if (path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
       Files.setPosixFilePermissions(path, OWNER_READ_WRITE);
@@ -140,6 +188,11 @@ public class FileCredentialStore implements CredentialStore {
     }
   }
 
+  /**
+   * Best-effort fallback for non-POSIX filesystems. Clears group/other permission bits where
+   * supported by the OS and ensures the owner can read and write the file. Does not configure
+   * Windows NTFS ACLs.
+   */
   private void setLegacyOwnerOnlyPermissions(File target) throws IOException {
     // disable access by other users if O/S allows it
     if (!target.setReadable(false, false)
