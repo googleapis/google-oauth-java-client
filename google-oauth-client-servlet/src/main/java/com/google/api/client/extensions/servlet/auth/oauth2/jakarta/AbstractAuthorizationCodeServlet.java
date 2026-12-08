@@ -162,30 +162,64 @@ public abstract class AbstractAuthorizationCodeServlet extends HttpServlet {
   }
 
   /**
-   * Handles user authorization by redirecting to the OAuth 2.0 authorization server.
+   * Handles user authorization by binding an OAuth 2.0 {@code state} parameter to the user's
+   * browser and redirecting to the OAuth 2.0 authorization server.
    *
-   * <p>Default implementation is to call {@code resp.sendRedirect(authorizationUrl.build())}.
-   * Subclasses may override to provide optional parameters such as the recommended state parameter.
-   * Sample implementation:
+   * <p>If {@code authorizationUrl} does not already contain a non-empty {@code state} parameter,
+   * this method generates a fresh 256-bit cryptographically random value and sets it on {@code
+   * authorizationUrl}. It then calls {@link #saveState(HttpServletRequest, HttpServletResponse,
+   * String)} before calling {@code resp.sendRedirect(authorizationUrl.build())}.
    *
-   * <pre>
-   * &#64;Override
-   * protected void onAuthorization(HttpServletRequest req, HttpServletResponse resp,
-   * AuthorizationCodeRequestUrl authorizationUrl) throws ServletException, IOException {
-   * authorizationUrl.setState("xyz");
-   * super.onAuthorization(req, resp, authorizationUrl);
-   * }
-   * </pre>
+   * <p>Subclasses overriding this method to customize query parameters must call {@code
+   * super.onAuthorization(req, resp, authorizationUrl)} (or call {@link #saveState} before
+   * redirecting) so the callback servlet can validate {@code state}. If a subclass provides its own
+   * custom {@code state} value, it must include at least 128 bits of cryptographic randomness and
+   * must never be a static or predictable string.
    *
-   * @param authorizationUrl authorization code request URL
    * @param req HTTP servlet request
+   * @param resp HTTP servlet response
+   * @param authorizationUrl authorization code request URL
    * @throws ServletException servlet exception
+   * @throws IOException I/O exception
    */
   protected void onAuthorization(
       HttpServletRequest req,
       HttpServletResponse resp,
       AuthorizationCodeRequestUrl authorizationUrl)
       throws ServletException, IOException {
+    // Generate a fresh random state token when none was set by a subclass, then persist the final
+    // value before redirecting so the paired callback servlet can validate it.
+    String state = authorizationUrl.getState();
+    if (state == null || state.isEmpty()) {
+      state = OAuth2StateCookie.generateState();
+      authorizationUrl.setState(state);
+    }
+    saveState(req, resp, state);
     resp.sendRedirect(authorizationUrl.build());
+  }
+
+  /**
+   * Persists the OAuth 2.0 {@code state} parameter for validation in {@link
+   * AbstractAuthorizationCodeCallbackServlet#isValidState}.
+   *
+   * <p>The default implementation stores a SHA-256 hash of {@code state} in an {@code HttpOnly},
+   * {@code SameSite=Lax} cookie ({@code __Host-oauth2_state} when {@link
+   * HttpServletRequest#isSecure()} is {@code true}, or {@code oauth2_state} otherwise), keeping a
+   * bounded ring of up to 5 recent hashes so concurrent login tabs work without overwriting each
+   * other.
+   *
+   * <p>Subclasses using custom storage (for example, server-side storage or cross-site embedded
+   * {@code <iframe>} flows) can override this method together with {@link
+   * AbstractAuthorizationCodeCallbackServlet#isValidState}.
+   *
+   * @param req HTTP servlet request
+   * @param resp HTTP servlet response
+   * @param state non-empty OAuth 2.0 {@code state} parameter value to bind to the user's session
+   * @throws ServletException servlet exception
+   * @throws IOException I/O exception
+   */
+  protected void saveState(HttpServletRequest req, HttpServletResponse resp, String state)
+      throws ServletException, IOException {
+    OAuth2StateCookie.setCookie(req, resp, state);
   }
 }
