@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import org.junit.Test;
@@ -45,6 +46,62 @@ public class LocalServerReceiverTest {
   }
 
   @Test
+  public void testDefaultBindsToLoopback() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+
+    try {
+      assertEquals("localhost", receiver.getBindAddress());
+      receiver.getRedirectUri();
+      InetSocketAddress bound = receiver.getBoundAddress();
+      assertFalse(
+          "callback server must not bind to all interfaces by default",
+          bound.getAddress().isAnyLocalAddress());
+      assertTrue(bound.getAddress().isLoopbackAddress());
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testSetHostBindsToConfiguredHost() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver.Builder().setHost("127.0.0.1").build();
+
+    try {
+      assertEquals("127.0.0.1", receiver.getBindAddress());
+      String redirectUri = receiver.getRedirectUri();
+      assertEquals("http://127.0.0.1:" + receiver.getPort() + "/Callback", redirectUri);
+      InetSocketAddress bound = receiver.getBoundAddress();
+      assertEquals("127.0.0.1", bound.getAddress().getHostAddress());
+      assertNotEquals(0, receiver.getPort());
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testSetBindAddressOverridesListenInterface() throws IOException {
+    LocalServerReceiver receiver =
+        new LocalServerReceiver.Builder().setHost("localhost").setBindAddress("127.0.0.1").build();
+
+    try {
+      assertEquals("127.0.0.1", receiver.getBindAddress());
+      String redirectUri = receiver.getRedirectUri();
+      assertEquals("http://localhost:" + receiver.getPort() + "/Callback", redirectUri);
+      InetSocketAddress bound = receiver.getBoundAddress();
+      assertEquals("127.0.0.1", bound.getAddress().getHostAddress());
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testEmptyBindAddressDefaultsToHost() {
+    LocalServerReceiver receiver =
+        new LocalServerReceiver.Builder().setHost("127.0.0.1").setBindAddress("").build();
+    assertEquals("127.0.0.1", receiver.getBindAddress());
+  }
+
+  @Test
   public void testRedirectUri() throws IOException {
     LocalServerReceiver receiver = new LocalServerReceiver("localhost", -1, null, null);
 
@@ -60,7 +117,7 @@ public class LocalServerReceiverTest {
   public void testCallbackPath() throws IOException {
     final String CALLBACK_PATH = "/Some/other/path";
     LocalServerReceiver receiver =
-        new LocalServerReceiver("localhost", -1, CALLBACK_PATH, null, null);
+        new LocalServerReceiver("localhost", null, -1, CALLBACK_PATH, null, null);
 
     HttpURLConnection connection = null;
     try {

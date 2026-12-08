@@ -28,15 +28,19 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.net.InetSocketAddress;
-import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
 
 /**
- * OAuth 2.0 verification code receiver that runs an HTTP server on a free port, waiting for a
- * redirect with the verification code.
+ * OAuth 2.0 verification code receiver that runs an embedded HTTP server on a free port, waiting
+ * for a redirect with the verification code.
+ *
+ * <p>By default, the server binds to {@link #getHost()} ({@code "localhost"} by default), which
+ * restricts callbacks to the local machine. Most callers should rely on this default. To listen on
+ * a different network interface than the {@code redirect_uri} host (for example, inside a container
+ * using port forwarding), configure {@link Builder#setBindAddress(String)}.
  *
  * <p>Implementation is thread-safe.
  *
@@ -64,8 +68,11 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
   /** Port to use or {@code -1} to select an unused port in {@link #getRedirectUri()}. */
   private int port;
 
-  /** Host name to use. */
+  /** Host name to use in redirect_uri. */
   private final String host;
+
+  /** Local network interface address to bind the embedded HTTP server to. */
+  private final String bindAddress;
 
   /** Callback path of redirect_uri. */
   private final String callbackPath;
@@ -83,48 +90,67 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
   private String failureLandingPageUrl;
 
   /**
-   * Constructor that starts the server on {@link #LOCALHOST} and an unused port.
+   * Constructor that binds the server to {@code "localhost"} on an unused port and uses {@code
+   * "localhost"} in {@code redirect_uri}.
    *
    * <p>Use {@link Builder} if you need to specify any of the optional parameters.
    */
   public LocalServerReceiver() {
-    this(LOCALHOST, -1, CALLBACK_PATH, null, null);
+    this(LOCALHOST, null, -1, CALLBACK_PATH, null, null);
   }
 
   /**
    * Constructor.
    *
-   * @param host Host name to use
+   * @param host Host name to use in {@code redirect_uri} and as the default bind address
    * @param port Port to use or {@code -1} to select an unused port
    */
   LocalServerReceiver(
       String host, int port, String successLandingPageUrl, String failureLandingPageUrl) {
-    this(host, port, CALLBACK_PATH, successLandingPageUrl, failureLandingPageUrl);
+    this(host, null, port, CALLBACK_PATH, successLandingPageUrl, failureLandingPageUrl);
   }
 
   /**
    * Constructor.
    *
-   * @param host Host name to use
+   * @param host Host name to use in {@code redirect_uri}
+   * @param bindAddress Local address to bind the HTTP server to, or {@code null}/empty to bind to
+   *     {@code host}
    * @param port Port to use or {@code -1} to select an unused port
    */
   LocalServerReceiver(
       String host,
+      String bindAddress,
       int port,
       String callbackPath,
       String successLandingPageUrl,
       String failureLandingPageUrl) {
     this.host = host;
+    // Default bindAddress to host so normal callers bind to the redirect_uri host (localhost).
+    this.bindAddress = (bindAddress != null && !bindAddress.isEmpty()) ? bindAddress : host;
     this.port = port;
     this.callbackPath = callbackPath;
     this.successLandingPageUrl = successLandingPageUrl;
     this.failureLandingPageUrl = failureLandingPageUrl;
   }
 
+  /**
+   * Starts the embedded HTTP server bound to {@link #getBindAddress()} (which defaults to {@link
+   * #getHost()}) and returns the {@code redirect_uri} for the OAuth authorization request.
+   *
+   * <p>When no explicit port was configured ({@code -1}), the operating system selects an unused
+   * ephemeral port on the bound address. The returned URI always uses {@link #getHost()} as its
+   * host component: {@code http://<host>:<port><callbackPath>}.
+   *
+   * @return redirect URI for the OAuth authorization request
+   * @throws IOException if the embedded HTTP server cannot bind to {@link #getBindAddress()} or
+   *     fails to start
+   */
   @Override
   public String getRedirectUri() throws IOException {
-
-    server = HttpServer.create(new InetSocketAddress(port != -1 ? port : findOpenPort()), 0);
+    // Pass port 0 when unset so the OS atomically allocates an unused ephemeral port on
+    // bindAddress.
+    server = HttpServer.create(new InetSocketAddress(bindAddress, port != -1 ? port : 0), 0);
     HttpContext context = server.createContext(callbackPath, new CallbackHandler());
     server.setExecutor(null);
 
@@ -138,16 +164,9 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
     return "http://" + this.getHost() + ":" + port + callbackPath;
   }
 
-  /*
-   * Copied from Jetty findFreePort() as referenced by: https://gist.github.com/vorburger/3429822
-   */
-  private int findOpenPort() {
-    try (ServerSocket socket = new ServerSocket(0)) {
-      socket.setReuseAddress(true);
-      return socket.getLocalPort();
-    } catch (IOException e) {
-      throw new IllegalStateException("No free TCP/IP port to start embedded HTTP Server on");
-    }
+  /** Returns the bound socket address of the running server, or {@code null} if not started. */
+  InetSocketAddress getBoundAddress() {
+    return server != null ? server.getAddress() : null;
   }
 
   /**
@@ -182,9 +201,28 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
     }
   }
 
-  /** Returns the host name to use. */
+  /**
+   * Returns the host name used in {@code redirect_uri} (defaults to {@code "localhost"}).
+   *
+   * <p>This host is also used as the server bind address when {@link
+   * Builder#setBindAddress(String)} is not set.
+   */
   public String getHost() {
     return host;
+  }
+
+  /**
+   * Returns the local network address that the embedded HTTP server binds to.
+   *
+   * <p>Defaults to {@link #getHost()} ({@code "localhost"} by default). Most callers do not need to
+   * override this value because binding to the {@code redirect_uri} host keeps the callback server
+   * on the local loopback interface. Override it via {@link Builder#setBindAddress(String)} only
+   * when the server must listen on a different network interface than the host in {@code
+   * redirect_uri} (for example, binding to {@code "0.0.0.0"} inside a container behind port
+   * forwarding while keeping {@code "localhost"} in {@code redirect_uri}).
+   */
+  public String getBindAddress() {
+    return bindAddress;
   }
 
   /**
@@ -206,8 +244,13 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
    */
   public static final class Builder {
 
-    /** Host name to use. */
+    /** Host name to use in redirect_uri. */
     private String host = LOCALHOST;
+
+    /**
+     * Optional local address to bind the HTTP server to, or {@code null} to bind to {@link #host}.
+     */
+    private String bindAddress;
 
     /** Port to use or {@code -1} to select an unused port. */
     private int port = -1;
@@ -220,17 +263,67 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
     /** Builds the {@link LocalServerReceiver}. */
     public LocalServerReceiver build() {
       return new LocalServerReceiver(
-          host, port, callbackPath, successLandingPageUrl, failureLandingPageUrl);
+          host, bindAddress, port, callbackPath, successLandingPageUrl, failureLandingPageUrl);
     }
 
-    /** Returns the host name to use. */
+    /**
+     * Returns the host name used in {@code redirect_uri} (defaults to {@code "localhost"}).
+     *
+     * <p>Also used as the server bind address when {@link #setBindAddress(String)} is not set.
+     */
     public String getHost() {
       return host;
     }
 
-    /** Sets the host name to use. */
+    /**
+     * Sets the host name used in {@code redirect_uri} (defaults to {@code "localhost"}).
+     *
+     * <p>Unless {@link #setBindAddress(String)} is also set, the embedded HTTP server binds to this
+     * host as well. For standard local desktop or CLI flows, leave this as {@code "localhost"} or
+     * set a loopback IP such as {@code "127.0.0.1"}.
+     *
+     * @param host host name to use in {@code redirect_uri}
+     * @return this builder
+     */
     public Builder setHost(String host) {
       this.host = host;
+      return this;
+    }
+
+    /**
+     * Returns the explicit local bind address override, or {@code null} or an empty string to bind
+     * to {@link #getHost()} (the default).
+     *
+     * @see #setBindAddress(String)
+     */
+    public String getBindAddress() {
+      return bindAddress;
+    }
+
+    /**
+     * Sets an explicit local network address for the embedded HTTP server to bind to, independent
+     * of {@link #getHost()}.
+     *
+     * <p>Most callers should leave this unset ({@code null} or empty). By default, the server binds
+     * to {@link #getHost()} ({@code "localhost"}), which listens only on the local loopback
+     * interface and matches {@code redirect_uri}.
+     *
+     * <p>Set this only when the server must listen on a different network interface than the host
+     * name sent in {@code redirect_uri}. For example, inside a container or VM using port
+     * forwarding, the browser on the host machine redirects to {@code
+     * http://localhost:<port>/Callback} while the container process must bind to {@code "0.0.0.0"}
+     * or its container interface address to receive forwarded traffic.
+     *
+     * <p>Binding to a non-loopback address such as {@code "0.0.0.0"} makes the callback server
+     * reachable from other hosts on that network interface. Avoid setting a non-loopback bind
+     * address unless your deployment requires it.
+     *
+     * @param bindAddress local IP address or host name to bind the embedded HTTP server to, or
+     *     {@code null}/empty to bind to {@link #getHost()}
+     * @return this builder
+     */
+    public Builder setBindAddress(String bindAddress) {
+      this.bindAddress = bindAddress;
       return this;
     }
 
