@@ -117,7 +117,7 @@ public class LocalServerReceiverTest {
   public void testCallbackPath() throws IOException {
     final String CALLBACK_PATH = "/Some/other/path";
     LocalServerReceiver receiver =
-        new LocalServerReceiver("localhost", -1, CALLBACK_PATH, null, null);
+        new LocalServerReceiver("localhost", null, -1, CALLBACK_PATH, null, null);
 
     HttpURLConnection connection = null;
     try {
