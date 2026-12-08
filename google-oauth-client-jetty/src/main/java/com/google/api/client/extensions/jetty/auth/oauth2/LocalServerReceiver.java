@@ -28,7 +28,6 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.net.InetSocketAddress;
-import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
@@ -64,8 +63,11 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
   /** Port to use or {@code -1} to select an unused port in {@link #getRedirectUri()}. */
   private int port;
 
-  /** Host name to use. */
+  /** Host name to use in redirect_uri. */
   private final String host;
+
+  /** Local network interface address to bind the embedded HTTP server to. */
+  private final String bindAddress;
 
   /** Callback path of redirect_uri. */
   private final String callbackPath;
@@ -114,7 +116,26 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
       String callbackPath,
       String successLandingPageUrl,
       String failureLandingPageUrl) {
+    this(host, null, port, callbackPath, successLandingPageUrl, failureLandingPageUrl);
+  }
+
+  /**
+   * Constructor.
+   *
+   * @param host Host name to use in {@code redirect_uri}
+   * @param bindAddress Local address to bind the HTTP server to, or {@code null}/empty to bind to
+   *     {@code host}
+   * @param port Port to use or {@code -1} to select an unused port
+   */
+  LocalServerReceiver(
+      String host,
+      String bindAddress,
+      int port,
+      String callbackPath,
+      String successLandingPageUrl,
+      String failureLandingPageUrl) {
     this.host = host;
+    this.bindAddress = (bindAddress != null && !bindAddress.isEmpty()) ? bindAddress : host;
     this.port = port;
     this.callbackPath = callbackPath;
     this.successLandingPageUrl = successLandingPageUrl;
@@ -123,8 +144,9 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
 
   @Override
   public String getRedirectUri() throws IOException {
-
-    server = HttpServer.create(new InetSocketAddress(port != -1 ? port : findOpenPort()), 0);
+    // Pass port 0 when unset so the OS atomically allocates an unused ephemeral port on
+    // bindAddress.
+    server = HttpServer.create(new InetSocketAddress(bindAddress, port != -1 ? port : 0), 0);
     HttpContext context = server.createContext(callbackPath, new CallbackHandler());
     server.setExecutor(null);
 
@@ -138,16 +160,9 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
     return "http://" + this.getHost() + ":" + port + callbackPath;
   }
 
-  /*
-   * Copied from Jetty findFreePort() as referenced by: https://gist.github.com/vorburger/3429822
-   */
-  private int findOpenPort() {
-    try (ServerSocket socket = new ServerSocket(0)) {
-      socket.setReuseAddress(true);
-      return socket.getLocalPort();
-    } catch (IOException e) {
-      throw new IllegalStateException("No free TCP/IP port to start embedded HTTP Server on");
-    }
+  /** Returns the bound socket address of the running server, or {@code null} if not started. */
+  InetSocketAddress getBoundAddress() {
+    return server != null ? server.getAddress() : null;
   }
 
   /**
@@ -182,9 +197,17 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
     }
   }
 
-  /** Returns the host name to use. */
+  /** Returns the host name to use in {@code redirect_uri}. */
   public String getHost() {
     return host;
+  }
+
+  /**
+   * Returns the local address the embedded HTTP server binds to (defaults to {@link #getHost()},
+   * which defaults to {@code "localhost"}).
+   */
+  public String getBindAddress() {
+    return bindAddress;
   }
 
   /**
@@ -206,8 +229,13 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
    */
   public static final class Builder {
 
-    /** Host name to use. */
+    /** Host name to use in redirect_uri. */
     private String host = LOCALHOST;
+
+    /**
+     * Optional local address to bind the HTTP server to, or {@code null} to bind to {@link #host}.
+     */
+    private String bindAddress;
 
     /** Port to use or {@code -1} to select an unused port. */
     private int port = -1;
@@ -220,7 +248,7 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
     /** Builds the {@link LocalServerReceiver}. */
     public LocalServerReceiver build() {
       return new LocalServerReceiver(
-          host, port, callbackPath, successLandingPageUrl, failureLandingPageUrl);
+          host, bindAddress, port, callbackPath, successLandingPageUrl, failureLandingPageUrl);
     }
 
     /** Returns the host name to use. */
@@ -231,6 +259,26 @@ public final class LocalServerReceiver implements VerificationCodeReceiver {
     /** Sets the host name to use. */
     public Builder setHost(String host) {
       this.host = host;
+      return this;
+    }
+
+    /**
+     * Returns the local bind address override, or {@code null} to default to {@link #getHost()}.
+     */
+    public String getBindAddress() {
+      return bindAddress;
+    }
+
+    /**
+     * Sets the local network address to bind the embedded HTTP server to.
+     *
+     * <p>When {@code null} or empty (the default), the server binds to {@link #getHost()} (which
+     * defaults to {@code "localhost"}). Setting a non-loopback address (for example {@code
+     * "0.0.0.0"} in a container using port forwarding) exposes the callback server to other hosts
+     * on that network interface.
+     */
+    public Builder setBindAddress(String bindAddress) {
+      this.bindAddress = bindAddress;
       return this;
     }
 
