@@ -26,7 +26,9 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import org.junit.Test;
@@ -600,6 +602,122 @@ public class LocalServerReceiverTest {
       sendLoginResult(thirdEndpoint, "?code=code-3&state=state-3");
       assertEquals("code-3", receiver.waitForCode("state-3"));
     } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testEphemeralPortReuseAllocatesFreshPortWhenPreviousPortIsOccupied()
+      throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      receiver.getRedirectUri();
+      InetSocketAddress firstBound = receiver.getBoundAddress();
+      receiver.stop();
+
+      // Occupy the previous ephemeral port so reuse must ask the OS for a fresh ephemeral port.
+      try (ServerSocket blocker =
+          new ServerSocket(firstBound.getPort(), 1, firstBound.getAddress())) {
+        String secondEndpoint = receiver.getRedirectUri();
+        assertNotEquals(firstBound.getPort(), receiver.getPort());
+        sendLoginResult(secondEndpoint, "?code=code-2&state=state-2");
+        assertEquals("code-2", receiver.waitForCode("state-2"));
+      }
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testDoubleGetRedirectUriStopsPreviousServer() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      String firstEndpoint = receiver.getRedirectUri();
+      sendLoginResult(firstEndpoint, "?code=stale-code&state=stale-state");
+
+      String secondEndpoint = receiver.getRedirectUri();
+      if (!firstEndpoint.equals(secondEndpoint)) {
+        try {
+          sendRawRequest("GET", firstEndpoint);
+          fail("Expected previous server to be stopped");
+        } catch (IOException expected) {
+          // Expected because the first server was stopped before starting the second one.
+        }
+      }
+
+      sendLoginResult(secondEndpoint, "?code=code-2&state=state-2");
+      assertEquals("code-2", receiver.waitForCode("state-2"));
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testDoubleGetRedirectUriOnFixedPortRebindsCleanly() throws IOException {
+    int fixedPort;
+    try (ServerSocket probe = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      fixedPort = probe.getLocalPort();
+    }
+
+    LocalServerReceiver receiver =
+        new LocalServerReceiver.Builder().setHost("127.0.0.1").setPort(fixedPort).build();
+    try {
+      String firstEndpoint = receiver.getRedirectUri();
+      String secondEndpoint = receiver.getRedirectUri();
+      assertEquals(firstEndpoint, secondEndpoint);
+
+      sendLoginResult(secondEndpoint, "?code=code-fixed&state=state-fixed");
+      assertEquals("code-fixed", receiver.waitForCode("state-fixed"));
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testStartupFailureReleasesBoundSocket() throws IOException {
+    int freePort;
+    try (ServerSocket probe = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      freePort = probe.getLocalPort();
+    }
+
+    LocalServerReceiver receiver =
+        new LocalServerReceiver.Builder()
+            .setHost("127.0.0.1")
+            .setPort(freePort)
+            .setCallbackPath("missing-leading-slash")
+            .build();
+    try {
+      receiver.getRedirectUri();
+      fail("Expected IllegalArgumentException for invalid callback path");
+    } catch (IllegalArgumentException expected) {
+      // Expected from HttpServer.createContext when path does not start with '/'.
+    } finally {
+      receiver.stop();
+    }
+
+    // Rebinding the same port succeeds immediately if the failed startup released the socket.
+    try (ServerSocket verifyFree =
+        new ServerSocket(freePort, 1, InetAddress.getByName("127.0.0.1"))) {
+      assertEquals(freePort, verifyFree.getLocalPort());
+    }
+  }
+
+  @Test
+  public void testDefaultLandingPageSetsContentTypeAndCacheControlHeaders() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    HttpURLConnection connection = null;
+    try {
+      String localEndpoint = receiver.getRedirectUri();
+      connection = (HttpURLConnection) new URL(localEndpoint).openConnection();
+      connection.setConnectTimeout(2000 /* ms */);
+      connection.setReadTimeout(2000 /* ms */);
+      assertEquals(200, connection.getResponseCode());
+      assertEquals("text/html; charset=UTF-8", connection.getHeaderField("Content-Type"));
+      assertEquals("no-store", connection.getHeaderField("Cache-Control"));
+    } finally {
+      if (connection != null) {
+        connection.disconnect();
+      }
       receiver.stop();
     }
   }

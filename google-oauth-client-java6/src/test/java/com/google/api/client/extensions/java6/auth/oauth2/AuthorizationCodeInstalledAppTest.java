@@ -35,8 +35,14 @@ import com.google.api.client.testing.http.MockHttpTransport;
 import com.google.api.client.testing.http.MockLowLevelHttpRequest;
 import com.google.api.client.testing.http.MockLowLevelHttpResponse;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import org.junit.Test;
 
 /** Tests {@link AuthorizationCodeInstalledApp}. */
@@ -161,12 +167,17 @@ public class AuthorizationCodeInstalledAppTest {
   }
 
   @Test
-  public void testAuthorize_subclassClearingStatePassesNullToReceiver() throws IOException {
+  public void testAuthorize_subclassClearingStateAbortsWithoutCallingWaitForCode()
+      throws IOException {
+    assertSubclassClearedStateRejected(null);
+    assertSubclassClearedStateRejected("");
+  }
+
+  private static void assertSubclassClearedStateRejected(final String clearedState)
+      throws IOException {
     final AtomicInteger tokenRequests = new AtomicInteger();
     AuthorizationCodeFlow flow = newFlow(tokenRequests);
-    final RecordingStateAwareReceiver receiver =
-        new RecordingStateAwareReceiver(
-            "code-1", new IOException("Invalid OAuth 2.0 state parameter"));
+    final RecordingStateAwareReceiver receiver = new RecordingStateAwareReceiver("code-1", null);
 
     AuthorizationCodeInstalledApp app =
         new AuthorizationCodeInstalledApp(
@@ -179,7 +190,7 @@ public class AuthorizationCodeInstalledAppTest {
           @Override
           protected void onAuthorization(AuthorizationCodeRequestUrl authorizationUrl)
               throws IOException {
-            authorizationUrl.setState(null);
+            authorizationUrl.setState(clearedState);
             super.onAuthorization(authorizationUrl);
           }
         };
@@ -191,37 +202,88 @@ public class AuthorizationCodeInstalledAppTest {
       assertTrue(expected.getMessage().contains("Invalid OAuth 2.0 state parameter"));
     }
 
-    assertNull(receiver.receivedExpectedState);
+    assertFalse(receiver.stateAwareWaitCalled);
+    assertFalse(receiver.legacyWaitCalled);
     assertEquals(0, tokenRequests.get());
     assertTrue(receiver.stopped);
   }
 
   @Test
-  public void testAuthorize_nonStateAwareReceiverUsesLegacyWaitForCode() throws IOException {
+  public void testAuthorize_nonStateAwareReceiverUsesLegacyWaitForCodeAndLogsWarning()
+      throws IOException {
     final AtomicInteger tokenRequests = new AtomicInteger();
     AuthorizationCodeFlow flow = newFlow(tokenRequests);
     final AtomicReference<String> browsedUrl = new AtomicReference<String>();
     final LegacyReceiver receiver = new LegacyReceiver("legacy-code");
+    final List<LogRecord> warnings = new ArrayList<LogRecord>();
+    Logger logger = Logger.getLogger(AuthorizationCodeInstalledApp.class.getName());
+    Handler captureHandler = new WarningCaptureHandler(warnings);
+    logger.addHandler(captureHandler);
+    try {
+      AuthorizationCodeInstalledApp app =
+          new AuthorizationCodeInstalledApp(
+              flow,
+              receiver,
+              new AuthorizationCodeInstalledApp.Browser() {
+                @Override
+                public void browse(String url) {
+                  browsedUrl.set(url);
+                }
+              });
 
-    AuthorizationCodeInstalledApp app =
-        new AuthorizationCodeInstalledApp(
-            flow,
-            receiver,
-            new AuthorizationCodeInstalledApp.Browser() {
-              @Override
-              public void browse(String url) {
-                browsedUrl.set(url);
-              }
-            });
+      Credential credential = app.authorize("user-1");
 
-    Credential credential = app.authorize("user-1");
+      assertNotNull(credential);
+      assertEquals("access-token-1", credential.getAccessToken());
+      assertTrue(receiver.waitCalled);
+      assertTrue(receiver.stopped);
+      assertNull(new GenericUrl(browsedUrl.get()).getFirst("state"));
+      assertEquals(1, tokenRequests.get());
+      assertEquals(1, warnings.size());
+      assertTrue(warnings.get(0).getMessage().contains("StateAwareVerificationCodeReceiver"));
+    } finally {
+      logger.removeHandler(captureHandler);
+    }
+  }
 
-    assertNotNull(credential);
-    assertEquals("access-token-1", credential.getAccessToken());
-    assertTrue(receiver.waitCalled);
-    assertTrue(receiver.stopped);
-    assertNull(new GenericUrl(browsedUrl.get()).getFirst("state"));
-    assertEquals(1, tokenRequests.get());
+  @Test
+  public void testAuthorize_promptReceiverDoesNotLogStateWarning() throws IOException {
+    final AtomicInteger tokenRequests = new AtomicInteger();
+    AuthorizationCodeFlow flow = newFlow(tokenRequests);
+    final List<LogRecord> warnings = new ArrayList<LogRecord>();
+    Logger logger = Logger.getLogger(AuthorizationCodeInstalledApp.class.getName());
+    Handler captureHandler = new WarningCaptureHandler(warnings);
+    logger.addHandler(captureHandler);
+    try {
+      AbstractPromptReceiver promptReceiver =
+          new AbstractPromptReceiver() {
+            @Override
+            public String getRedirectUri() {
+              return "urn:ietf:wg:oauth:2.0:oob";
+            }
+
+            @Override
+            public String waitForCode() {
+              return "prompt-code";
+            }
+          };
+      AuthorizationCodeInstalledApp app =
+          new AuthorizationCodeInstalledApp(
+              flow,
+              promptReceiver,
+              new AuthorizationCodeInstalledApp.Browser() {
+                @Override
+                public void browse(String url) {}
+              });
+
+      Credential credential = app.authorize("user-1");
+
+      assertNotNull(credential);
+      assertEquals(1, tokenRequests.get());
+      assertTrue(warnings.isEmpty());
+    } finally {
+      logger.removeHandler(captureHandler);
+    }
   }
 
   private static AuthorizationCodeFlow newFlow(final AtomicInteger tokenRequests) {
@@ -258,6 +320,7 @@ public class AuthorizationCodeInstalledAppTest {
     private final String codeToReturn;
     private final IOException failureToThrow;
     String receivedExpectedState;
+    boolean stateAwareWaitCalled;
     boolean legacyWaitCalled;
     boolean stopped;
 
@@ -279,6 +342,7 @@ public class AuthorizationCodeInstalledAppTest {
 
     @Override
     public String waitForCode(String expectedState) throws IOException {
+      stateAwareWaitCalled = true;
       receivedExpectedState = expectedState;
       if (failureToThrow != null) {
         throw failureToThrow;
@@ -316,5 +380,26 @@ public class AuthorizationCodeInstalledAppTest {
     public void stop() {
       stopped = true;
     }
+  }
+
+  private static final class WarningCaptureHandler extends Handler {
+    private final List<LogRecord> warnings;
+
+    WarningCaptureHandler(List<LogRecord> warnings) {
+      this.warnings = warnings;
+    }
+
+    @Override
+    public void publish(LogRecord record) {
+      if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
+        warnings.add(record);
+      }
+    }
+
+    @Override
+    public void flush() {}
+
+    @Override
+    public void close() {}
   }
 }

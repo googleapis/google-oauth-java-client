@@ -23,7 +23,6 @@ import static java.net.HttpURLConnection.HTTP_OK;
 import com.google.api.client.extensions.java6.auth.oauth2.StateAwareVerificationCodeReceiver;
 import com.google.api.client.util.Throwables;
 import com.sun.net.httpserver.Headers;
-import com.sun.net.httpserver.HttpContext;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
@@ -48,7 +47,10 @@ import java.util.concurrent.Semaphore;
  * a different network interface than the {@code redirect_uri} host (for example, inside a container
  * using port forwarding), configure {@link Builder#setBindAddress(String)}.
  *
- * <p>Implementation is thread-safe.
+ * <p>Implementation is thread-safe for a single active authorization cycle across the caller
+ * thread, the embedded HTTP handler thread, and concurrent {@link #stop()} calls. Sequential reuse
+ * across multiple authorizations is supported after {@link #stop()}, while concurrent overlapping
+ * authorizations must use separate {@code LocalServerReceiver} instances.
  *
  * @author Yaniv Inbar
  * @since 1.11
@@ -72,7 +74,7 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
   String error;
 
   /** State parameter received in the OAuth callback or {@code null} for none. */
-  String state;
+  private String state;
 
   /** Whether an OAuth callback carrying {@code code} or {@code error} has been latched. */
   private boolean callbackReceived;
@@ -83,7 +85,10 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
   /** To block until receiving an authorization response or stop() is called. */
   final Semaphore waitUnlessSignaled = new Semaphore(0 /* initially zero permit */);
 
-  /** Port to use or {@code -1} to select an unused port in {@link #getRedirectUri()}. */
+  /** Configured port ({@code -1} to allocate a fresh ephemeral port on each start). */
+  private final int configuredPort;
+
+  /** Active bound port after {@link #getRedirectUri()}, or {@link #configuredPort} before. */
   private int port;
 
   /** Host name to use in redirect_uri. */
@@ -146,6 +151,7 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
     this.host = host;
     // Default bindAddress to host so normal callers bind to the redirect_uri host (localhost).
     this.bindAddress = (bindAddress != null && !bindAddress.isEmpty()) ? bindAddress : host;
+    this.configuredPort = port;
     this.port = port;
     this.callbackPath = callbackPath;
     this.successLandingPageUrl = successLandingPageUrl;
@@ -156,9 +162,12 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
    * Starts the embedded HTTP server bound to {@link #getBindAddress()} (which defaults to {@link
    * #getHost()}) and returns the {@code redirect_uri} for the OAuth authorization request.
    *
-   * <p>When no explicit port was configured ({@code -1}), the operating system selects an unused
-   * ephemeral port on the bound address. The returned URI always uses {@link #getHost()} as its
-   * host component: {@code http://<host>:<port><callbackPath>}.
+   * <p>When no explicit port was configured ({@code -1}), each call asks the operating system to
+   * allocate a fresh unused ephemeral port on the bound address rather than reusing a previously
+   * bound ephemeral port. If a server from an earlier {@code getRedirectUri()} call is still
+   * running on this instance without an intervening {@link #stop()}, it is stopped before starting
+   * the new server. The returned URI always uses {@link #getHost()} as its host component: {@code
+   * http://<host>:<port><callbackPath>}.
    *
    * @return redirect URI for the OAuth authorization request
    * @throws IOException if the embedded HTTP server cannot bind to {@link #getBindAddress()} or
@@ -166,8 +175,10 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
    */
   @Override
   public String getRedirectUri() throws IOException {
-    int configuredPort;
+    HttpServer previousServer;
     synchronized (lock) {
+      previousServer = server;
+      server = null;
       // Reset callback state and drain leftover permits so a receiver instance can be safely
       // reused across multiple authorization attempts.
       code = null;
@@ -176,36 +187,47 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
       callbackReceived = false;
       stopped = false;
       waitUnlessSignaled.drainPermits();
-      configuredPort = port;
+    }
+    if (previousServer != null) {
+      previousServer.stop(0);
     }
 
-    // Pass port 0 when unset so the OS atomically allocates an unused ephemeral port on
-    // bindAddress.
-    HttpServer startedServer =
-        HttpServer.create(
-            new InetSocketAddress(bindAddress, configuredPort != -1 ? configuredPort : 0), 0);
-    HttpContext context = startedServer.createContext(callbackPath, new CallbackHandler());
-    startedServer.setExecutor(null);
-
+    // Create unbound first so createContext/setExecutor failures never leave a bound socket behind.
+    HttpServer startedServer = HttpServer.create();
     int boundPort;
     try {
+      startedServer.createContext(callbackPath, new CallbackHandler());
+      startedServer.setExecutor(null);
+      // Pass port 0 when unset so the OS atomically allocates a fresh unused ephemeral port on
+      // bindAddress on each authorization attempt.
+      startedServer.bind(
+          new InetSocketAddress(bindAddress, configuredPort != -1 ? configuredPort : 0), 0);
       startedServer.start();
       boundPort = startedServer.getAddress().getPort();
     } catch (Exception e) {
+      try {
+        startedServer.stop(0);
+      } catch (RuntimeException stopException) {
+        e.addSuppressed(stopException);
+      }
       Throwables.propagateIfPossible(e);
       throw new IOException(e);
     }
 
     boolean alreadyStopped;
+    HttpServer supersededServer = null;
     synchronized (lock) {
       port = boundPort;
       alreadyStopped = stopped;
       if (!alreadyStopped) {
+        supersededServer = server;
         server = startedServer;
       }
     }
     if (alreadyStopped) {
       startedServer.stop(0);
+    } else if (supersededServer != null) {
+      supersededServer.stop(0);
     }
     return "http://" + this.getHost() + ":" + boundPort + callbackPath;
   }
@@ -221,8 +243,9 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
    * Blocks until the server receives a login result, or the server is stopped by {@link #stop()},
    * to return an authorization code without validating the OAuth 2.0 {@code state} parameter.
    *
-   * <p>Prefer {@link #waitForCode(String)} whenever a {@code state} parameter was included in the
-   * authorization request.
+   * <p>Omitting {@code state} validation leaves the callback endpoint exposed to OAuth 2.0 login
+   * cross-site request forgery (CSRF). Prefer {@link #waitForCode(String)} whenever a {@code state}
+   * parameter was included in the authorization request.
    *
    * @return authorization code if login succeeds; may return {@code null} if the server is stopped
    *     by {@link #stop()}
@@ -341,7 +364,8 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
   }
 
   /**
-   * Returns the port to use or {@code -1} to select an unused port in {@link #getRedirectUri()}.
+   * Returns the bound port after {@link #getRedirectUri()}, or the configured port ({@code -1} to
+   * allocate a fresh OS ephemeral port on each {@link #getRedirectUri()} call) before starting.
    */
   public int getPort() {
     synchronized (lock) {
@@ -504,7 +528,7 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
 
         // Only accept GET requests so stray browser OPTIONS/HEAD/POST probes cannot abort an
         // in-progress authorization flow.
-        if (!"GET".equalsIgnoreCase(httpExchange.getRequestMethod())) {
+        if (!"GET".equals(httpExchange.getRequestMethod())) {
           httpExchange.sendResponseHeaders(HTTP_BAD_METHOD, -1);
           return;
         }
@@ -603,10 +627,10 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
     }
 
     private void writeLandingHtml(HttpExchange exchange, Headers headers) throws IOException {
+      headers.set("Content-Type", "text/html; charset=UTF-8");
+      headers.set("Cache-Control", "no-store");
+      exchange.sendResponseHeaders(HTTP_OK, 0);
       try (OutputStream os = exchange.getResponseBody()) {
-        exchange.sendResponseHeaders(HTTP_OK, 0);
-        headers.add("ContentType", "text/html");
-
         OutputStreamWriter doc = new OutputStreamWriter(os, StandardCharsets.UTF_8);
         doc.write("<html>");
         doc.write("<head><title>OAuth 2.0 Authentication Token Received</title></head>");

@@ -128,14 +128,25 @@ public class AuthorizationCodeInstalledApp {
         // Populate a fresh random state token before calling onAuthorization so subclasses can
         // inspect or customize the URL while still validating the final state on callback.
         authorizationUrl.setState(generateState());
+      } else if (!(receiver instanceof AbstractPromptReceiver)) {
+        LOGGER.log(
+            Level.WARNING,
+            "VerificationCodeReceiver {0} does not implement StateAwareVerificationCodeReceiver;"
+                + " OAuth 2.0 state parameter validation is skipped.",
+            receiver.getClass().getName());
       }
       onAuthorization(authorizationUrl);
       // receive authorization code and exchange it for an access token
-      String code =
-          stateAware
-              ? ((StateAwareVerificationCodeReceiver) receiver)
-                  .waitForCode(authorizationUrl.getState())
-              : receiver.waitForCode();
+      String code;
+      if (stateAware) {
+        String expectedState = authorizationUrl.getState();
+        if (expectedState == null || expectedState.isEmpty()) {
+          throw new IOException("Invalid OAuth 2.0 state parameter");
+        }
+        code = ((StateAwareVerificationCodeReceiver) receiver).waitForCode(expectedState);
+      } else {
+        code = receiver.waitForCode();
+      }
       TokenResponse response = flow.newTokenRequest(code).setRedirectUri(redirectUri).execute();
       // store credential and return it
       return flow.createAndStoreCredential(response, userId);
