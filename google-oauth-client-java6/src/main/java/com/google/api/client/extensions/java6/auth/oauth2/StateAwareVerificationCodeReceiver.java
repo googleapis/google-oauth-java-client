@@ -20,13 +20,18 @@ import java.io.IOException;
  * Extension of {@link VerificationCodeReceiver} that validates the OAuth 2.0 {@code state}
  * parameter returned in the authorization callback against an expected value.
  *
+ * <p>This is defined as a separate sub-interface rather than adding a method directly to {@link
+ * VerificationCodeReceiver} so existing custom implementations remain binary- and source-compatible
+ * under Java 7 (which does not support interface {@code default} methods).
+ *
  * <p>When a receiver implements this interface, {@link AuthorizationCodeInstalledApp#authorize}
  * automatically generates a random {@code state} parameter on the authorization request URL and
  * passes it to {@link #waitForCode(String)} before exchanging the authorization code for tokens.
  *
  * <p>Custom delegating wrappers around a {@link StateAwareVerificationCodeReceiver} should also
- * implement this interface and forward {@link #waitForCode(String)} so {@code state} validation is
- * preserved.
+ * implement this interface and forward {@link #waitForCode(String)}; otherwise the {@code
+ * instanceof} check in {@link AuthorizationCodeInstalledApp} will silently fall back to the legacy
+ * no-argument {@link #waitForCode()} without {@code state} validation.
  *
  * <p>Implementation should be thread-safe.
  */
@@ -35,6 +40,11 @@ public interface StateAwareVerificationCodeReceiver extends VerificationCodeRece
   /**
    * Waits for an authorization callback and validates that the returned {@code state} parameter
    * matches {@code expectedState} before returning the verification code.
+   *
+   * <p>Implementations must reject {@code null} or empty {@code expectedState} values so callers
+   * cannot accidentally disable CSRF protection, and must verify {@code state} before inspecting
+   * {@code error} or returning {@code code} so unauthenticated callbacks cannot spoof errors or
+   * inject authorization codes.
    *
    * @param expectedState non-null, non-empty expected OAuth 2.0 {@code state} parameter value
    * @return verification code received from the authorization server

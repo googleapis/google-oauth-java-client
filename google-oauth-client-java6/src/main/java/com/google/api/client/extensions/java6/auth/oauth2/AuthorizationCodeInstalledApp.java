@@ -69,9 +69,18 @@ public class AuthorizationCodeInstalledApp {
   private static final Logger LOGGER =
       Logger.getLogger(AuthorizationCodeInstalledApp.class.getName());
 
+  /**
+   * Default OS-seeded CSPRNG for OAuth 2.0 {@code state} generation. Uses the no-arg constructor
+   * (never manually seeded) rather than {@code SecureRandom.getInstanceStrong()} to avoid blocking
+   * on {@code /dev/random} in headless or low-entropy environments.
+   */
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
-  /** 256 bits of random entropy, encoded as a 43-character URL-safe Base64 state token. */
+  /**
+   * 32 random bytes (256 bits of entropy) encode to 43 unpadded Base64URL characters, providing a
+   * 128-bit collision and post-quantum margin (matching RFC 7636 PKCE verifiers) while staying
+   * compact in authorization URLs and CLI output.
+   */
   private static final int STATE_BYTE_LENGTH = 32;
 
   private final Browser browser;
@@ -129,6 +138,9 @@ public class AuthorizationCodeInstalledApp {
         // inspect or customize the URL while still validating the final state on callback.
         authorizationUrl.setState(generateState());
       } else if (!(receiver instanceof AbstractPromptReceiver)) {
+        // Prompt receivers read codes pasted manually from the terminal rather than accepting a
+        // browser HTTP redirect, so only warn for non-prompt receivers (such as custom HTTP
+        // receivers or delegating wrappers) where omitting state leaves the callback exposed.
         LOGGER.log(
             Level.WARNING,
             "VerificationCodeReceiver {0} does not implement StateAwareVerificationCodeReceiver;"
@@ -139,6 +151,8 @@ public class AuthorizationCodeInstalledApp {
       // receive authorization code and exchange it for an access token
       String code;
       if (stateAware) {
+        // Re-read state after onAuthorization so custom subclass overrides are validated, and fail
+        // closed here rather than relying solely on the receiver if a subclass cleared state.
         String expectedState = authorizationUrl.getState();
         if (expectedState == null || expectedState.isEmpty()) {
           throw new IOException("Invalid OAuth 2.0 state parameter");
@@ -178,7 +192,13 @@ public class AuthorizationCodeInstalledApp {
     browser.browse(url);
   }
 
-  /** Generates a 256-bit URL-safe Base64 random value for the OAuth 2.0 {@code state} parameter. */
+  /**
+   * Generates a 256-bit URL-safe Base64 random value for the OAuth 2.0 {@code state} parameter.
+   *
+   * <p>Uses {@link Base64#encodeBase64URLSafeString(byte[])} for Java 7 compatibility without
+   * adding a compile-time Guava dependency, and because unpadded Base64URL emits only {@code
+   * [A-Za-z0-9_-]} characters that require no URL percent-encoding.
+   */
   private static String generateState() {
     byte[] bytes = new byte[STATE_BYTE_LENGTH];
     SECURE_RANDOM.nextBytes(bytes);

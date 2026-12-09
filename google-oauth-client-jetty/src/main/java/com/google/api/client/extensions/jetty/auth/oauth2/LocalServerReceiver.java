@@ -37,6 +37,7 @@ import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * OAuth 2.0 verification code receiver that runs an embedded HTTP server on a free port, waiting
@@ -59,28 +60,52 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
 
   private static final String CALLBACK_PATH = "/Callback";
 
+  /**
+   * Guards the paired callback fields ({@link #code}, {@link #error}, {@link #state}, and {@link
+   * #callbackReceived}) across the HTTP dispatcher thread and the caller thread.
+   *
+   * <p>A single monitor is needed instead of individual {@code volatile} fields so the first
+   * callback latches all four fields atomically and {@link #waitForCode(String)} reads them as one
+   * consistent snapshot, preventing a second HTTP request from mixing a new {@code code} with the
+   * first request's {@code state}. This lock is only ever held for brief in-memory field reads or
+   * writes (never around semaphore waits, network I/O, or {@link HttpServer#stop(int)}), so it
+   * cannot deadlock or add noticeable latency.
+   */
   private final Object lock = new Object();
 
-  /** Server or {@code null} before {@link #getRedirectUri()}. */
-  private HttpServer server;
+  /**
+   * Running server or {@code null} before {@link #getRedirectUri()} or after {@link #stop()}.
+   * Stored in an {@link AtomicReference} so {@link #stop()} can detach and shut down the server at
+   * most once without holding {@link #lock} (calling {@code HttpServer.stop(0)} joins the HTTP
+   * dispatcher thread and would deadlock if {@link #lock} were held).
+   */
+  private final AtomicReference<HttpServer> server = new AtomicReference<HttpServer>();
 
-  /** Verification code or {@code null} for none. */
+  /** Verification code or {@code null} for none. Kept package-private for binary compatibility. */
   String code;
 
-  /** Error code or {@code null} for none. */
+  /** Error code or {@code null} for none. Kept package-private for binary compatibility. */
   String error;
 
   /** State parameter received in the OAuth callback or {@code null} for none. */
   private String state;
 
-  /** Whether an OAuth callback carrying {@code code} or {@code error} has been latched. */
+  /**
+   * Whether an OAuth callback carrying {@code code} or {@code error} has been latched for the
+   * current authorization cycle. Distinguishes an early {@link #stop()} from a callback with a
+   * missing {@code state}, and blocks subsequent requests from overwriting the latched fields.
+   */
   private boolean callbackReceived;
 
   /** To block until receiving an authorization response or stop() is called. */
   final Semaphore waitUnlessSignaled = new Semaphore(0 /* initially zero permit */);
 
-  /** Port to use or {@code -1} to select an unused port in {@link #getRedirectUri()}. */
-  private int port;
+  /**
+   * Port to use or {@code -1} to select an unused port in {@link #getRedirectUri()}. Declared
+   * {@code volatile} so {@link #getPort()} observes the bound port across threads without needing
+   * {@link #lock}.
+   */
+  private volatile int port;
 
   /** Host name to use in redirect_uri. */
   private final String host;
@@ -162,21 +187,20 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
    */
   @Override
   public String getRedirectUri() throws IOException {
-    int configuredPort;
     synchronized (lock) {
+      // Clear callback fields and drain leftover stop() permits so sequential reuse of the same
+      // receiver instance starts from a clean state.
       code = null;
       error = null;
       state = null;
       callbackReceived = false;
       waitUnlessSignaled.drainPermits();
-      configuredPort = port;
     }
 
     // Pass port 0 when unset so the OS atomically allocates an unused ephemeral port on
     // bindAddress.
     HttpServer startedServer =
-        HttpServer.create(
-            new InetSocketAddress(bindAddress, configuredPort != -1 ? configuredPort : 0), 0);
+        HttpServer.create(new InetSocketAddress(bindAddress, port != -1 ? port : 0), 0);
     startedServer.createContext(callbackPath, new CallbackHandler());
     startedServer.setExecutor(null);
 
@@ -188,18 +212,15 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
       Throwables.propagateIfPossible(e);
       throw new IOException(e);
     }
-    synchronized (lock) {
-      server = startedServer;
-      port = boundPort;
-    }
+    port = boundPort;
+    server.set(startedServer);
     return "http://" + this.getHost() + ":" + boundPort + callbackPath;
   }
 
   /** Returns the bound socket address of the running server, or {@code null} if not started. */
   InetSocketAddress getBoundAddress() {
-    synchronized (lock) {
-      return server != null ? server.getAddress() : null;
-    }
+    HttpServer currentServer = server.get();
+    return currentServer != null ? currentServer.getAddress() : null;
   }
 
   /**
@@ -217,6 +238,7 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
    */
   @Override
   public String waitForCode() throws IOException {
+    // Acquire outside lock so CallbackHandler can acquire lock to latch the incoming callback.
     waitUnlessSignaled.acquireUninterruptibly();
     synchronized (lock) {
       if (error != null) {
@@ -231,6 +253,10 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
    * the callback {@code state} parameter matches {@code expectedState} in constant time, and
    * returns the authorization code.
    *
+   * <p>The {@code state} parameter is checked before inspecting {@code error} or returning {@code
+   * code} so unauthenticated requests with a missing or mismatched {@code state} cannot inject
+   * spoofed error messages or authorization codes.
+   *
    * @param expectedState non-null, non-empty expected OAuth 2.0 {@code state} parameter value
    * @return authorization code received from the authorization server
    * @throws IOException if {@code expectedState} is null or empty, the receiver is stopped before a
@@ -240,14 +266,19 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
    */
   @Override
   public String waitForCode(String expectedState) throws IOException {
+    // Reject missing expectedState before waiting so misconfigured callers fail fast instead of
+    // blocking indefinitely for a callback that could never pass validation.
     if (expectedState == null || expectedState.isEmpty()) {
       throw new IOException("Invalid OAuth 2.0 state parameter");
     }
+    // Acquire outside lock so CallbackHandler is never blocked from latching the incoming request.
     waitUnlessSignaled.acquireUninterruptibly();
     synchronized (lock) {
       if (!callbackReceived) {
         throw new IOException("Verification code receiver stopped");
       }
+      // Compare state in constant time before inspecting error or code so forged callbacks cannot
+      // spoof error messages or leak timing information about expectedState.
       if (state == null
           || !MessageDigest.isEqual(
               expectedState.getBytes(StandardCharsets.UTF_8),
@@ -267,11 +298,9 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
   @Override
   public void stop() throws IOException {
     waitUnlessSignaled.release();
-    HttpServer serverToStop;
-    synchronized (lock) {
-      serverToStop = server;
-      server = null;
-    }
+    // Atomically detach the server and stop it outside lock. HttpServer.stop(0) joins the HTTP
+    // dispatcher thread, which would deadlock if lock were held while a CallbackHandler is active.
+    HttpServer serverToStop = server.getAndSet(null);
     if (serverToStop != null) {
       try {
         serverToStop.stop(0);
@@ -310,9 +339,7 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
    * Returns the port to use or {@code -1} to select an unused port in {@link #getRedirectUri()}.
    */
   public int getPort() {
-    synchronized (lock) {
-      return port;
-    }
+    return port;
   }
 
   /** Returns callback path used in redirect_uri. */
@@ -448,6 +475,8 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
     @Override
     public void handle(HttpExchange httpExchange) throws IOException {
       try {
+        // Reject stray paths (such as /favicon.ico) and non-GET methods (such as browser
+        // OPTIONS/HEAD/POST probes) without latching so they cannot abort an in-progress login.
         if (!callbackPath.equals(httpExchange.getRequestURI().getPath())) {
           httpExchange.sendResponseHeaders(HTTP_NOT_FOUND, -1);
           return;
@@ -459,6 +488,8 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
 
         Map<String, String> parms;
         try {
+          // Parse the raw query string before percent-decoding so encoded '&' or '=' characters
+          // inside parameter values cannot split or smuggle extra query parameters.
           parms = queryToMap(httpExchange.getRequestURI().getRawQuery());
         } catch (IllegalArgumentException e) {
           httpExchange.sendResponseHeaders(HTTP_BAD_REQUEST, -1);
@@ -468,11 +499,15 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
         String callbackError = parms.get("error");
         String callbackCode = parms.get("code");
         String callbackState = parms.get("state");
+        // Ignore bare requests to callbackPath (for example, browser prefetches or connectivity
+        // checks) without latching so they do not consume the single callback slot.
         if (callbackCode == null && callbackError == null) {
           writeLandingHtml(httpExchange, httpExchange.getResponseHeaders());
           return;
         }
 
+        // Latch only the first OAuth callback under lock so a later request cannot overwrite the
+        // paired code, error, and state fields while waitForCode is validating them.
         boolean latched = false;
         synchronized (lock) {
           if (!callbackReceived) {
@@ -484,6 +519,8 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
           }
         }
 
+        // Send the HTTP response outside lock so slow browser I/O never delays waitForCode, and
+        // release the semaphore in finally so waitForCode still wakes if the client disconnects.
         try {
           sendCallbackResponse(httpExchange, callbackError);
         } finally {
@@ -510,6 +547,10 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
       }
     }
 
+    /**
+     * Parses a raw URL query string into decoded key/value pairs, rejecting duplicate OAuth 2.0
+     * callback parameters ({@code code}, {@code error}, or {@code state}) per RFC 6749 section 3.1.
+     */
     private Map<String, String> queryToMap(String rawQuery) {
       Map<String, String> result = new HashMap<String, String>();
       if (rawQuery != null && !rawQuery.isEmpty()) {
@@ -517,11 +558,15 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
           if (param.isEmpty()) {
             continue;
           }
+          // Split on the first '=' rather than String.split("=") so '=' characters inside values
+          // (such as Base64 padding) are preserved.
           int equalsIndex = param.indexOf('=');
           String key =
               decodeQueryComponent(equalsIndex >= 0 ? param.substring(0, equalsIndex) : param);
           String value =
               equalsIndex >= 0 ? decodeQueryComponent(param.substring(equalsIndex + 1)) : "";
+          // Check duplicates after decoding keys so percent-encoded duplicates (e.g. %63ode)
+          // cannot bypass the check and introduce parameter-precedence ambiguity.
           if (("code".equals(key) || "error".equals(key) || "state".equals(key))
               && result.containsKey(key)) {
             throw new IllegalArgumentException("Duplicate OAuth 2.0 parameter: " + key);
@@ -534,6 +579,8 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
 
     private String decodeQueryComponent(String component) {
       try {
+        // Use the charset-name overload because URLDecoder.decode(String, Charset) requires Java
+        // 10 while this module targets Java 7.
         return URLDecoder.decode(component, StandardCharsets.UTF_8.name());
       } catch (UnsupportedEncodingException e) {
         throw new AssertionError("UTF-8 must be supported", e);
