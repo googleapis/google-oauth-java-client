@@ -30,19 +30,17 @@ import com.google.api.client.http.BasicAuthentication;
 import com.google.api.client.http.GenericUrl;
 import com.google.api.client.testing.http.MockHttpTransport;
 import com.google.api.client.testing.json.MockJsonFactory;
-import jakarta.servlet.ServletConfig;
-import jakarta.servlet.ServletContext;
 import jakarta.servlet.ServletException;
-import jakarta.servlet.ServletRegistration;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.io.UnsupportedEncodingException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.URLDecoder;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -72,7 +70,7 @@ public class AbstractAuthorizationCodeServletStateTest {
 
     FakeResponse authResp = new FakeResponse();
     authServlet.service(
-        newRequest(AUTH_BASE_URL, null, true, null, null), authResp.asHttpServletResponse());
+        newRequest(AUTH_BASE_URL, null, true, null), authResp.asHttpServletResponse());
 
     assertNotNull(authResp.redirectLocation);
     GenericUrl redirectUrl = new GenericUrl(authResp.redirectLocation);
@@ -91,8 +89,7 @@ public class AbstractAuthorizationCodeServletStateTest {
             CALLBACK_BASE_URL,
             "code=valid-code&state=" + state,
             true,
-            new Cookie[] {browserCookie},
-            Collections.singletonMap("state", new String[] {state})),
+            new Cookie[] {browserCookie}),
         cbResp.asHttpServletResponse());
 
     assertEquals(1, tokenExchanges.get());
@@ -115,7 +112,7 @@ public class AbstractAuthorizationCodeServletStateTest {
 
     FakeResponse authResp = new FakeResponse();
     authServlet.service(
-        newRequest("http://localhost:8080/auth", null, false, null, null),
+        newRequest("http://localhost:8080/auth", null, false, null),
         authResp.asHttpServletResponse());
 
     String state = (String) new GenericUrl(authResp.redirectLocation).getFirst("state");
@@ -130,8 +127,7 @@ public class AbstractAuthorizationCodeServletStateTest {
             "http://localhost:8080/oauth2callback",
             "code=local-code&state=" + state,
             false,
-            new Cookie[] {browserCookie},
-            Collections.singletonMap("state", new String[] {state})),
+            new Cookie[] {browserCookie}),
         cbResp.asHttpServletResponse());
 
     assertEquals(1, tokenExchanges.get());
@@ -148,7 +144,7 @@ public class AbstractAuthorizationCodeServletStateTest {
     FakeResponse cbResp = new FakeResponse();
 
     callbackServlet.doGet(
-        newRequest(CALLBACK_BASE_URL, "code=attacker-code", true, null, null),
+        newRequest(CALLBACK_BASE_URL, "code=attacker-code", true, null),
         cbResp.asHttpServletResponse());
 
     assertEquals(HttpServletResponse.SC_FORBIDDEN, cbResp.errorCode);
@@ -170,8 +166,7 @@ public class AbstractAuthorizationCodeServletStateTest {
             CALLBACK_BASE_URL,
             "code=attacker-code&state=wrong-state",
             true,
-            new Cookie[] {validCookie},
-            Collections.singletonMap("state", new String[] {"wrong-state"})),
+            new Cookie[] {validCookie}),
         cbResp.asHttpServletResponse());
 
     assertEquals(HttpServletResponse.SC_FORBIDDEN, cbResp.errorCode);
@@ -186,12 +181,7 @@ public class AbstractAuthorizationCodeServletStateTest {
     FakeResponse cbResp = new FakeResponse();
 
     callbackServlet.doGet(
-        newRequest(
-            CALLBACK_BASE_URL,
-            "code=attacker-code&state=some-state",
-            true,
-            null,
-            Collections.singletonMap("state", new String[] {"some-state"})),
+        newRequest(CALLBACK_BASE_URL, "code=attacker-code&state=some-state", true, null),
         cbResp.asHttpServletResponse());
 
     assertEquals(HttpServletResponse.SC_FORBIDDEN, cbResp.errorCode);
@@ -206,25 +196,25 @@ public class AbstractAuthorizationCodeServletStateTest {
     Cookie validCookie =
         new Cookie(OAuth2StateCookie.HOST_COOKIE_NAME, OAuth2StateCookie.hashState("valid-state"));
 
+    // Duplicate literal state parameter in query string.
     FakeResponse cbResp1 = new FakeResponse();
     callbackServlet.doGet(
         newRequest(
             CALLBACK_BASE_URL,
             "code=c&state=evil&state=valid-state",
             true,
-            new Cookie[] {validCookie},
-            Collections.singletonMap("state", new String[] {"evil", "valid-state"})),
+            new Cookie[] {validCookie}),
         cbResp1.asHttpServletResponse());
     assertEquals(HttpServletResponse.SC_FORBIDDEN, cbResp1.errorCode);
 
+    // Duplicate parameter whose name is percent-encoded (containers decode it to "state").
     FakeResponse cbResp2 = new FakeResponse();
     callbackServlet.doGet(
         newRequest(
             CALLBACK_BASE_URL,
             "code=c&st%61te=evil&state=valid-state",
             true,
-            new Cookie[] {validCookie},
-            null),
+            new Cookie[] {validCookie}),
         cbResp2.asHttpServletResponse());
     assertEquals(HttpServletResponse.SC_FORBIDDEN, cbResp2.errorCode);
     assertEquals(0, tokenExchanges.get());
@@ -245,8 +235,7 @@ public class AbstractAuthorizationCodeServletStateTest {
             CALLBACK_BASE_URL,
             "code=c&state=valid",
             true,
-            new Cookie[] {attackerCookie, legitimateCookie},
-            Collections.singletonMap("state", new String[] {"valid"})),
+            new Cookie[] {attackerCookie, legitimateCookie}),
         cbResp.asHttpServletResponse());
 
     assertEquals(HttpServletResponse.SC_FORBIDDEN, cbResp.errorCode);
@@ -258,13 +247,15 @@ public class AbstractAuthorizationCodeServletStateTest {
     AtomicInteger tokenExchanges = new AtomicInteger();
     TestCallbackServlet callbackServlet = new TestCallbackServlet(newStubFlow(tokenExchanges));
 
+    // Unauthenticated error callback without state is rejected before onError.
     FakeResponse rejectedResp = new FakeResponse();
     callbackServlet.doGet(
-        newRequest(CALLBACK_BASE_URL, "error=access_denied", true, null, null),
+        newRequest(CALLBACK_BASE_URL, "error=access_denied", true, null),
         rejectedResp.asHttpServletResponse());
     assertEquals(HttpServletResponse.SC_FORBIDDEN, rejectedResp.errorCode);
     assertEquals(0, callbackServlet.errorCount);
 
+    // Legitimate error callback with matching state invokes onError and clears cookie.
     Cookie validCookie =
         new Cookie(OAuth2StateCookie.HOST_COOKIE_NAME, OAuth2StateCookie.hashState("real-state"));
     FakeResponse validResp = new FakeResponse();
@@ -273,8 +264,7 @@ public class AbstractAuthorizationCodeServletStateTest {
             CALLBACK_BASE_URL,
             "error=access_denied&state=real-state",
             true,
-            new Cookie[] {validCookie},
-            Collections.singletonMap("state", new String[] {"real-state"})),
+            new Cookie[] {validCookie}),
         validResp.asHttpServletResponse());
     assertEquals(0, validResp.errorCode);
     assertEquals(1, callbackServlet.errorCount);
@@ -282,80 +272,52 @@ public class AbstractAuthorizationCodeServletStateTest {
   }
 
   @Test
-  public void testMultiTabBoundedRingAndSingleConsumption() throws Exception {
+  public void testNewLoginReplacesPendingStateAndStateIsSingleUse() throws Exception {
     AtomicInteger tokenExchanges = new AtomicInteger();
     AuthorizationCodeFlow flow = newStubFlow(tokenExchanges);
     TestAuthServlet authServlet = new TestAuthServlet(flow);
     TestCallbackServlet callbackServlet = new TestCallbackServlet(flow);
 
-    List<String> states = new ArrayList<String>();
-    Cookie currentCookie = null;
-    for (int i = 0; i < 6; i++) {
-      FakeResponse resp = new FakeResponse();
-      Cookie[] incoming = currentCookie == null ? null : new Cookie[] {currentCookie};
-      authServlet.service(
-          newRequest(AUTH_BASE_URL, null, true, incoming, null), resp.asHttpServletResponse());
-      String state = (String) new GenericUrl(resp.redirectLocation).getFirst("state");
-      states.add(state);
-      currentCookie = parseCookie(resp.setCookieHeaders.get(0));
-    }
+    // Start two logins in the same browser. The second replaces the first.
+    FakeResponse firstResp = new FakeResponse();
+    authServlet.service(
+        newRequest(AUTH_BASE_URL, null, true, null), firstResp.asHttpServletResponse());
+    String firstState = (String) new GenericUrl(firstResp.redirectLocation).getFirst("state");
+    Cookie firstCookie = parseCookie(firstResp.setCookieHeaders.get(0));
 
-    FakeResponse evictedResp = new FakeResponse();
+    FakeResponse secondResp = new FakeResponse();
+    authServlet.service(
+        newRequest(AUTH_BASE_URL, null, true, new Cookie[] {firstCookie}),
+        secondResp.asHttpServletResponse());
+    String secondState = (String) new GenericUrl(secondResp.redirectLocation).getFirst("state");
+    Cookie secondCookie = parseCookie(secondResp.setCookieHeaders.get(0));
+    assertEquals(OAuth2StateCookie.hashState(secondState), secondCookie.getValue());
+
+    // The older login tab is rejected and leaves the pending cookie untouched.
+    FakeResponse staleResp = new FakeResponse();
     callbackServlet.doGet(
         newRequest(
-            CALLBACK_BASE_URL,
-            "code=c0&state=" + states.get(0),
-            true,
-            new Cookie[] {currentCookie},
-            Collections.singletonMap("state", new String[] {states.get(0)})),
-        evictedResp.asHttpServletResponse());
-    assertEquals(HttpServletResponse.SC_FORBIDDEN, evictedResp.errorCode);
+            CALLBACK_BASE_URL, "code=c1&state=" + firstState, true, new Cookie[] {secondCookie}),
+        staleResp.asHttpServletResponse());
+    assertEquals(HttpServletResponse.SC_FORBIDDEN, staleResp.errorCode);
+    assertTrue(staleResp.setCookieHeaders.isEmpty());
 
-    FakeResponse tab2Resp = new FakeResponse();
+    // The most recent login completes and clears the cookie.
+    FakeResponse latestResp = new FakeResponse();
     callbackServlet.doGet(
         newRequest(
-            CALLBACK_BASE_URL,
-            "code=c1&state=" + states.get(1),
-            true,
-            new Cookie[] {currentCookie},
-            Collections.singletonMap("state", new String[] {states.get(1)})),
-        tab2Resp.asHttpServletResponse());
-    assertEquals(0, tab2Resp.errorCode);
-    assertEquals(1, tokenExchanges.get());
-    assertFalse(tab2Resp.setCookieHeaders.get(0).contains("Max-Age=0"));
-    Cookie updatedCookie = parseCookie(tab2Resp.setCookieHeaders.get(0));
+            CALLBACK_BASE_URL, "code=c2&state=" + secondState, true, new Cookie[] {secondCookie}),
+        latestResp.asHttpServletResponse());
+    assertEquals(0, latestResp.errorCode);
+    assertTrue(latestResp.setCookieHeaders.get(0).contains("Max-Age=0"));
 
+    // Replaying the same callback after the browser dropped the cookie is rejected.
     FakeResponse replayResp = new FakeResponse();
     callbackServlet.doGet(
-        newRequest(
-            CALLBACK_BASE_URL,
-            "code=c1&state=" + states.get(1),
-            true,
-            new Cookie[] {updatedCookie},
-            Collections.singletonMap("state", new String[] {states.get(1)})),
+        newRequest(CALLBACK_BASE_URL, "code=c2&state=" + secondState, true, null),
         replayResp.asHttpServletResponse());
     assertEquals(HttpServletResponse.SC_FORBIDDEN, replayResp.errorCode);
-
-    Cookie rollingCookie = updatedCookie;
-    for (int i = 2; i < 6; i++) {
-      FakeResponse resp = new FakeResponse();
-      callbackServlet.doGet(
-          newRequest(
-              CALLBACK_BASE_URL,
-              "code=c" + i + "&state=" + states.get(i),
-              true,
-              new Cookie[] {rollingCookie},
-              Collections.singletonMap("state", new String[] {states.get(i)})),
-          resp.asHttpServletResponse());
-      assertEquals(0, resp.errorCode);
-      if (i < 5) {
-        assertFalse(resp.setCookieHeaders.get(0).contains("Max-Age=0"));
-        rollingCookie = parseCookie(resp.setCookieHeaders.get(0));
-      } else {
-        assertTrue(resp.setCookieHeaders.get(0).contains("Max-Age=0"));
-      }
-    }
-    assertEquals(5, tokenExchanges.get());
+    assertEquals(1, tokenExchanges.get());
   }
 
   @Test
@@ -378,7 +340,7 @@ public class AbstractAuthorizationCodeServletStateTest {
 
     FakeResponse authResp = new FakeResponse();
     authServlet.service(
-        newRequest(AUTH_BASE_URL, null, true, null, null), authResp.asHttpServletResponse());
+        newRequest(AUTH_BASE_URL, null, true, null), authResp.asHttpServletResponse());
     assertEquals(
         "custom-random-state-1234567890abcdef",
         new GenericUrl(authResp.redirectLocation).getFirst("state"));
@@ -390,9 +352,7 @@ public class AbstractAuthorizationCodeServletStateTest {
             CALLBACK_BASE_URL,
             "code=c&state=custom-random-state-1234567890abcdef",
             true,
-            new Cookie[] {cookie},
-            Collections.singletonMap(
-                "state", new String[] {"custom-random-state-1234567890abcdef"})),
+            new Cookie[] {cookie}),
         cbResp.asHttpServletResponse());
     assertEquals(1, tokenExchanges.get());
   }
@@ -402,6 +362,7 @@ public class AbstractAuthorizationCodeServletStateTest {
     AtomicInteger tokenExchanges = new AtomicInteger();
     AuthorizationCodeFlow flow = newStubFlow(tokenExchanges);
 
+    // Subclass validating a custom token without cookies succeeds.
     TestCallbackServlet allowingCallback =
         new TestCallbackServlet(flow) {
           @Override
@@ -414,10 +375,11 @@ public class AbstractAuthorizationCodeServletStateTest {
         };
     FakeResponse okResp = new FakeResponse();
     allowingCallback.doGet(
-        newRequest(CALLBACK_BASE_URL, "code=c&state=app-token", true, null, null),
+        newRequest(CALLBACK_BASE_URL, "code=c&state=app-token", true, null),
         okResp.asHttpServletResponse());
     assertEquals(1, tokenExchanges.get());
 
+    // Subclass committing a custom redirect inside isValidState does not trigger sendError(403).
     TestCallbackServlet redirectingCallback =
         new TestCallbackServlet(flow) {
           @Override
@@ -432,168 +394,11 @@ public class AbstractAuthorizationCodeServletStateTest {
         };
     FakeResponse redirResp = new FakeResponse();
     redirectingCallback.doGet(
-        newRequest(CALLBACK_BASE_URL, "code=c&state=bad", true, null, null),
+        newRequest(CALLBACK_BASE_URL, "code=c&state=bad", true, null),
         redirResp.asHttpServletResponse());
     assertEquals("/custom-error", redirResp.redirectLocation);
     assertEquals(0, redirResp.errorCode);
     assertEquals(1, tokenExchanges.get());
-  }
-
-  @Test
-  public void testInitWarnsOnlyWhenDirectlyRegisteredWithoutPairedAuthServlet() throws Exception {
-    Logger logger = Logger.getLogger(AbstractAuthorizationCodeCallbackServlet.class.getName());
-    final List<String> warnings = new ArrayList<String>();
-    Handler handler =
-        new Handler() {
-          @Override
-          public void publish(LogRecord record) {
-            if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
-              warnings.add(record.getMessage());
-            }
-          }
-
-          @Override
-          public void flush() {}
-
-          @Override
-          public void close() {}
-        };
-    logger.addHandler(handler);
-    try {
-      AuthorizationCodeFlow flow = newStubFlow(new AtomicInteger());
-
-      TestCallbackServlet unpaired = new TestCallbackServlet(flow);
-      unpaired.init(
-          newServletConfig(Collections.singletonMap("cb", unpaired.getClass().getName())));
-      assertEquals(1, warnings.size());
-      assertTrue(warnings.get(0).contains("isValidState()"));
-
-      warnings.clear();
-      Map<String, String> pairedRegs = new HashMap<String, String>();
-      pairedRegs.put("auth", TestAuthServlet.class.getName());
-      pairedRegs.put("cb", unpaired.getClass().getName());
-      unpaired.init(newServletConfig(pairedRegs));
-      assertTrue(warnings.isEmpty());
-
-      warnings.clear();
-      TestCallbackServlet customValidator =
-          new TestCallbackServlet(flow) {
-            @Override
-            protected boolean isValidState(
-                HttpServletRequest req,
-                HttpServletResponse resp,
-                AuthorizationCodeResponseUrl responseUrl) {
-              return true;
-            }
-          };
-      customValidator.init(
-          newServletConfig(Collections.singletonMap("cb", customValidator.getClass().getName())));
-      assertTrue(warnings.isEmpty());
-
-      warnings.clear();
-      unpaired.init(newServletConfig(Collections.singletonMap("default", "java.lang.Object")));
-      assertTrue(warnings.isEmpty());
-
-      // Subclass overrides init() without calling super.init() -> still warns.
-      warnings.clear();
-      TestCallbackServlet overridesNoArgInit =
-          new TestCallbackServlet(flow) {
-            @Override
-            public void init() {
-              // Intentionally omits super.init().
-            }
-          };
-      overridesNoArgInit.init(
-          newServletConfig(
-              Collections.singletonMap("cb", overridesNoArgInit.getClass().getName())));
-      assertEquals(1, warnings.size());
-      assertTrue(warnings.get(0).contains("isValidState()"));
-    } finally {
-      logger.removeHandler(handler);
-    }
-  }
-
-  @Test
-  public void testVerifyDropsMalformedEntriesDuplicatesAndCapsRemainingRing() throws Exception {
-    AtomicInteger tokenExchanges = new AtomicInteger();
-    TestCallbackServlet callbackServlet = new TestCallbackServlet(newStubFlow(tokenExchanges));
-    String matchedHash = OAuth2StateCookie.hashState("valid-state");
-    String otherHash = OAuth2StateCookie.hashState("other-tab-state");
-
-    // Malformed trailing entry is dropped and never reflected into Set-Cookie.
-    Cookie malformedCookie =
-        new Cookie(OAuth2StateCookie.HOST_COOKIE_NAME, matchedHash + ".bad; Domain=.evil.com");
-    FakeResponse resp1 = new FakeResponse();
-    callbackServlet.doGet(
-        newRequest(
-            CALLBACK_BASE_URL,
-            "code=c1&state=valid-state",
-            true,
-            new Cookie[] {malformedCookie},
-            Collections.singletonMap("state", new String[] {"valid-state"})),
-        resp1.asHttpServletResponse());
-    assertEquals(0, resp1.errorCode);
-    assertEquals(1, resp1.setCookieHeaders.size());
-    assertTrue(resp1.setCookieHeaders.get(0).contains("Max-Age=0"));
-    assertFalse(resp1.setCookieHeaders.get(0).contains("evil.com"));
-
-    // Valid sibling hash survives while malformed segment is stripped.
-    Cookie mixedCookie =
-        new Cookie(
-            OAuth2StateCookie.HOST_COOKIE_NAME,
-            matchedHash + "." + otherHash + ".injected; Path=/evil");
-    FakeResponse resp2 = new FakeResponse();
-    callbackServlet.doGet(
-        newRequest(
-            CALLBACK_BASE_URL,
-            "code=c2&state=valid-state",
-            true,
-            new Cookie[] {mixedCookie},
-            Collections.singletonMap("state", new String[] {"valid-state"})),
-        resp2.asHttpServletResponse());
-    assertEquals(0, resp2.errorCode);
-    assertEquals(otherHash, parseCookie(resp2.setCookieHeaders.get(0)).getValue());
-    assertFalse(resp2.setCookieHeaders.get(0).contains("injected"));
-
-    // Duplicate copies of the matched hash are all removed so replay cannot succeed.
-    Cookie duplicateHashCookie =
-        new Cookie(OAuth2StateCookie.HOST_COOKIE_NAME, matchedHash + "." + matchedHash);
-    FakeResponse resp3 = new FakeResponse();
-    callbackServlet.doGet(
-        newRequest(
-            CALLBACK_BASE_URL,
-            "code=c3&state=valid-state",
-            true,
-            new Cookie[] {duplicateHashCookie},
-            Collections.singletonMap("state", new String[] {"valid-state"})),
-        resp3.asHttpServletResponse());
-    assertEquals(0, resp3.errorCode);
-    assertTrue(resp3.setCookieHeaders.get(0).contains("Max-Age=0"));
-
-    // Oversized cookie with 7 valid hashes is capped to MAX_PENDING_STATES (5) on rewrite.
-    StringBuilder oversized = new StringBuilder(matchedHash);
-    List<String> extraHashes = new ArrayList<String>();
-    for (int i = 0; i < 6; i++) {
-      String hash = OAuth2StateCookie.hashState("extra-tab-" + i);
-      extraHashes.add(hash);
-      oversized.append('.').append(hash);
-    }
-    Cookie oversizedCookie = new Cookie(OAuth2StateCookie.HOST_COOKIE_NAME, oversized.toString());
-    FakeResponse resp4 = new FakeResponse();
-    callbackServlet.doGet(
-        newRequest(
-            CALLBACK_BASE_URL,
-            "code=c4&state=valid-state",
-            true,
-            new Cookie[] {oversizedCookie},
-            Collections.singletonMap("state", new String[] {"valid-state"})),
-        resp4.asHttpServletResponse());
-    assertEquals(0, resp4.errorCode);
-    String[] rewrittenEntries = parseCookie(resp4.setCookieHeaders.get(0)).getValue().split("\\.");
-    assertEquals(OAuth2StateCookie.MAX_PENDING_STATES, rewrittenEntries.length);
-    assertEquals(extraHashes.get(1), rewrittenEntries[0]);
-    assertEquals(extraHashes.get(5), rewrittenEntries[4]);
-    assertEquals(4, tokenExchanges.get());
   }
 
   @Test
@@ -620,6 +425,7 @@ public class AbstractAuthorizationCodeServletStateTest {
     try {
       AuthorizationCodeFlow flow = newStubFlow(new AtomicInteger());
 
+      // Short custom state logs warning without leaking the state value itself.
       TestAuthServlet shortStateServlet =
           new TestAuthServlet(flow) {
             @Override
@@ -633,12 +439,12 @@ public class AbstractAuthorizationCodeServletStateTest {
             }
           };
       shortStateServlet.service(
-          newRequest(AUTH_BASE_URL, null, true, null, null),
-          new FakeResponse().asHttpServletResponse());
+          newRequest(AUTH_BASE_URL, null, true, null), new FakeResponse().asHttpServletResponse());
       assertEquals(1, warnings.size());
       assertTrue(warnings.get(0).contains("length 3"));
       assertFalse(warnings.get(0).contains("xyz"));
 
+      // Strong custom state over HTTPS emits no warning.
       warnings.clear();
       TestAuthServlet strongStateServlet =
           new TestAuthServlet(flow) {
@@ -653,21 +459,22 @@ public class AbstractAuthorizationCodeServletStateTest {
             }
           };
       strongStateServlet.service(
-          newRequest(AUTH_BASE_URL, null, true, null, null),
-          new FakeResponse().asHttpServletResponse());
+          newRequest(AUTH_BASE_URL, null, true, null), new FakeResponse().asHttpServletResponse());
       assertTrue(warnings.isEmpty());
 
+      // HTTPS redirect URI with req.isSecure() == false logs proxy warning.
       warnings.clear();
       TestAuthServlet proxyServlet = new TestAuthServlet(flow);
       FakeResponse proxyResp = new FakeResponse();
       proxyServlet.service(
-          newRequest("http://app.example.com/auth", null, false, null, null),
+          newRequest("http://app.example.com/auth", null, false, null),
           proxyResp.asHttpServletResponse());
       assertEquals(1, warnings.size());
       assertTrue(warnings.get(0).contains("isSecure()"));
       assertTrue(
           proxyResp.setCookieHeaders.get(0).startsWith(OAuth2StateCookie.PLAIN_COOKIE_NAME + "="));
 
+      // Plain HTTP redirect URI (e.g. localhost) with req.isSecure() == false emits no warning.
       warnings.clear();
       TestAuthServlet localHttpServlet =
           new TestAuthServlet(flow) {
@@ -677,7 +484,7 @@ public class AbstractAuthorizationCodeServletStateTest {
             }
           };
       localHttpServlet.service(
-          newRequest("http://localhost:8080/auth", null, false, null, null),
+          newRequest("http://localhost:8080/auth", null, false, null),
           new FakeResponse().asHttpServletResponse());
       assertTrue(warnings.isEmpty());
     } finally {
@@ -718,12 +525,17 @@ public class AbstractAuthorizationCodeServletStateTest {
     return new Cookie(nameValue.substring(0, eq), nameValue.substring(eq + 1));
   }
 
+  /**
+   * Builds a GET request. {@code getParameterValues} is derived from {@code queryString} the same
+   * way a servlet container decodes it.
+   */
   private static HttpServletRequest newRequest(
       final String requestUrl,
       final String queryString,
       final boolean secure,
-      final Cookie[] cookies,
-      final Map<String, String[]> paramValues) {
+      final Cookie[] cookies)
+      throws UnsupportedEncodingException {
+    final Map<String, List<String>> params = parseQuery(queryString);
     return (HttpServletRequest)
         Proxy.newProxyInstance(
             HttpServletRequest.class.getClassLoader(),
@@ -745,7 +557,8 @@ public class AbstractAuthorizationCodeServletStateTest {
                   return cookies;
                 }
                 if ("getParameterValues".equals(name)) {
-                  return paramValues == null ? null : paramValues.get(args[0]);
+                  List<String> values = params.get(args[0]);
+                  return values == null ? null : values.toArray(new String[0]);
                 }
                 if ("getMethod".equals(name)) {
                   return "GET";
@@ -755,54 +568,24 @@ public class AbstractAuthorizationCodeServletStateTest {
             });
   }
 
-  private static ServletConfig newServletConfig(final Map<String, String> servletClassNames) {
-    final Map<String, ServletRegistration> registrations =
-        new HashMap<String, ServletRegistration>();
-    for (Map.Entry<String, String> entry : servletClassNames.entrySet()) {
-      final String className = entry.getValue();
-      ServletRegistration reg =
-          (ServletRegistration)
-              Proxy.newProxyInstance(
-                  ServletRegistration.class.getClassLoader(),
-                  new Class<?>[] {ServletRegistration.class},
-                  new InvocationHandler() {
-                    @Override
-                    public Object invoke(Object proxy, Method method, Object[] args) {
-                      if ("getClassName".equals(method.getName())) {
-                        return className;
-                      }
-                      return defaultValue(method.getReturnType());
-                    }
-                  });
-      registrations.put(entry.getKey(), reg);
+  private static Map<String, List<String>> parseQuery(String queryString)
+      throws UnsupportedEncodingException {
+    Map<String, List<String>> params = new HashMap<String, List<String>>();
+    if (queryString == null) {
+      return params;
     }
-    final ServletContext context =
-        (ServletContext)
-            Proxy.newProxyInstance(
-                ServletContext.class.getClassLoader(),
-                new Class<?>[] {ServletContext.class},
-                new InvocationHandler() {
-                  @Override
-                  public Object invoke(Object proxy, Method method, Object[] args) {
-                    if ("getServletRegistrations".equals(method.getName())) {
-                      return registrations;
-                    }
-                    return defaultValue(method.getReturnType());
-                  }
-                });
-    return (ServletConfig)
-        Proxy.newProxyInstance(
-            ServletConfig.class.getClassLoader(),
-            new Class<?>[] {ServletConfig.class},
-            new InvocationHandler() {
-              @Override
-              public Object invoke(Object proxy, Method method, Object[] args) {
-                if ("getServletContext".equals(method.getName())) {
-                  return context;
-                }
-                return defaultValue(method.getReturnType());
-              }
-            });
+    for (String pair : queryString.split("&")) {
+      int eq = pair.indexOf('=');
+      String key = URLDecoder.decode(eq >= 0 ? pair.substring(0, eq) : pair, "UTF-8");
+      String value = eq >= 0 ? URLDecoder.decode(pair.substring(eq + 1), "UTF-8") : "";
+      List<String> values = params.get(key);
+      if (values == null) {
+        values = new ArrayList<String>();
+        params.put(key, values);
+      }
+      values.add(value);
+    }
+    return params;
   }
 
   private static Object defaultValue(Class<?> returnType) {

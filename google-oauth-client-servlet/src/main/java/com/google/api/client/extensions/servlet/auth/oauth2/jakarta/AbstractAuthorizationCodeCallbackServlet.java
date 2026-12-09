@@ -18,18 +18,13 @@ import com.google.api.client.auth.oauth2.AuthorizationCodeFlow;
 import com.google.api.client.auth.oauth2.AuthorizationCodeResponseUrl;
 import com.google.api.client.auth.oauth2.Credential;
 import com.google.api.client.auth.oauth2.TokenResponse;
-import jakarta.servlet.ServletConfig;
-import jakarta.servlet.ServletContext;
 import jakarta.servlet.ServletException;
-import jakarta.servlet.ServletRegistration;
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
-import java.util.Map;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.logging.Logger;
 
 /**
  * Thread-safe OAuth 2.0 authorization code callback servlet using the jakarta namespace to process
@@ -102,9 +97,6 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
 
   private static final long serialVersionUID = 1L;
 
-  private static final Logger LOGGER =
-      Logger.getLogger(AbstractAuthorizationCodeCallbackServlet.class.getName());
-
   /** Lock on the flow. */
   private final Lock lock = new ReentrantLock();
 
@@ -113,14 +105,6 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
    * initialized in {@link #initializeFlow()}.
    */
   private AuthorizationCodeFlow flow;
-
-  @Override
-  public void init(ServletConfig config) throws ServletException {
-    // Override init(ServletConfig) rather than no-arg init() because subclasses commonly override
-    // init() without calling super.init(), whereas servlet containers always call this method.
-    super.init(config);
-    warnIfPotentiallyUnpaired();
-  }
 
   @Override
   protected final void doGet(HttpServletRequest req, HttpServletResponse resp)
@@ -163,24 +147,42 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
    * Validates the OAuth 2.0 {@code state} parameter on the callback request before handling errors,
    * exchanging the authorization code, or storing credentials.
    *
-   * <p>The default implementation verifies {@link AuthorizationCodeResponseUrl#getState()} against
+   * <p>The default implementation checks {@link AuthorizationCodeResponseUrl#getState()} against
    * the {@code HttpOnly}, {@code SameSite=Lax} cookie set by {@link
    * AbstractAuthorizationCodeServlet#saveState} ({@code __Host-oauth2_state} when {@link
-   * HttpServletRequest#isSecure()} is {@code true}, or {@code oauth2_state} otherwise), rejects
-   * duplicate {@code state} query parameters and duplicate state cookies, and removes the matched
-   * hash upon success.
+   * HttpServletRequest#isSecure()} is {@code true}, or {@code oauth2_state} otherwise). It rejects
+   * duplicate {@code state} query parameters and duplicate state cookies, and clears the cookie on
+   * a match. The cookie expires 15 minutes after the login starts, and only the most recently
+   * started login in a browser can complete.
    *
-   * <p>Applications that extend only {@link AbstractAuthorizationCodeCallbackServlet} without using
-   * {@link AbstractAuthorizationCodeServlet} to start authorization must override this method to
-   * validate their own {@code state} token. Otherwise, callbacks will be rejected with HTTP 403.
-   * Applications running behind a TLS-terminating reverse proxy should configure the servlet
+   * <p>Applications that start authorization outside {@link AbstractAuthorizationCodeServlet} must
+   * override this method. Otherwise, every callback is rejected with HTTP 403. For example, if the
+   * application stored its own random state in the session when it started the login:
+   *
+   * <pre>{@code
+   * protected boolean isValidState(HttpServletRequest req, HttpServletResponse resp,
+   *     AuthorizationCodeResponseUrl responseUrl) {
+   *   HttpSession session = req.getSession(false);
+   *   if (session == null) {
+   *     return false;
+   *   }
+   *   Object expected = session.getAttribute("oauth2_state");
+   *   session.removeAttribute("oauth2_state");
+   *   return expected != null && expected.equals(responseUrl.getState());
+   * }
+   * }</pre>
+   *
+   * <p>Returning {@code true} restores the behavior from before {@code state} validation was added.
+   * This is not recommended because it lets an attacker link their own account to the user's
+   * session.
+   *
+   * <p>Applications running behind a TLS-terminating reverse proxy should configure the servlet
    * container so {@link HttpServletRequest#isSecure()} returns {@code true} (for example, via
    * Tomcat's {@code RemoteIpValve} or Jetty's {@code ForwardedRequestCustomizer}) to enable the
-   * {@code __Host-} prefix and {@code Secure} cookie attribute.
-   *
-   * <p>Cookie expiration (15 minutes) is enforced by the browser. Applications requiring
-   * server-enforced TTL or cross-site embedded {@code <iframe>} support should override {@link
-   * AbstractAuthorizationCodeServlet#saveState} and this method with server-side storage.
+   * {@code __Host-} prefix and {@code Secure} cookie attribute. Applications that need several
+   * concurrent logins per browser, server-enforced expiry, or cross-site embedded {@code <iframe>}
+   * support should override {@link AbstractAuthorizationCodeServlet#saveState} and this method with
+   * server-side storage.
    *
    * @param req HTTP servlet request
    * @param resp HTTP servlet response
@@ -192,7 +194,7 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
   protected boolean isValidState(
       HttpServletRequest req, HttpServletResponse resp, AuthorizationCodeResponseUrl responseUrl)
       throws ServletException, IOException {
-    return OAuth2StateCookie.verifyAndClear(req, resp, responseUrl.getState());
+    return OAuth2StateCookie.consume(req, resp, responseUrl.getState());
   }
 
   /**
@@ -216,104 +218,6 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
     if (!resp.isCommitted()) {
       resp.sendError(HttpServletResponse.SC_FORBIDDEN, "Invalid state parameter");
     }
-  }
-
-  /**
-   * Logs a startup warning when this callback servlet is registered directly in the servlet
-   * container, does not override {@link #isValidState}, and no paired {@link
-   * AbstractAuthorizationCodeServlet} registration is present.
-   *
-   * <p>This check is purely diagnostic and never relaxes {@link #doGet} enforcement.
-   */
-  private void warnIfPotentiallyUnpaired() {
-    try {
-      if (overridesIsValidState()) {
-        return;
-      }
-      ServletContext context = getServletContext();
-      if (context == null) {
-        return;
-      }
-      if (Boolean.FALSE.equals(hasRegisteredAuthorizationServlet(context))) {
-        LOGGER.warning(
-            "AbstractAuthorizationCodeCallbackServlet validates the OAuth 2.0 state parameter by"
-                + " default using a cookie set by AbstractAuthorizationCodeServlet, but no"
-                + " AbstractAuthorizationCodeServlet registration was detected and isValidState()"
-                + " is not overridden. If your application initiates OAuth authorization outside"
-                + " AbstractAuthorizationCodeServlet, override isValidState() to validate your"
-                + " state parameter. Otherwise, callbacks will be rejected with HTTP 403.");
-      }
-    } catch (Throwable ignored) {
-      // Purely diagnostic; never fail servlet initialization (for example, when initialized
-      // without a ServletConfig in unit tests or under a restrictive SecurityManager).
-    }
-  }
-
-  /**
-   * Walks the subclass hierarchy up to (but excluding) {@link
-   * AbstractAuthorizationCodeCallbackServlet} so intermediate base classes overriding {@link
-   * #isValidState} are recognized without matching this class's default implementation.
-   */
-  private boolean overridesIsValidState() {
-    Class<?> clazz = getClass();
-    while (clazz != null && clazz != AbstractAuthorizationCodeCallbackServlet.class) {
-      try {
-        clazz.getDeclaredMethod(
-            "isValidState",
-            HttpServletRequest.class,
-            HttpServletResponse.class,
-            AuthorizationCodeResponseUrl.class);
-        return true;
-      } catch (NoSuchMethodException e) {
-        clazz = clazz.getSuperclass();
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Returns {@code Boolean.TRUE} if an {@link AbstractAuthorizationCodeServlet} subclass is
-   * registered, {@code Boolean.FALSE} if this callback servlet is directly registered without any
-   * {@link AbstractAuthorizationCodeServlet}, or {@code null} if servlet registrations are
-   * unavailable or managed indirectly (for example, via a Guice or Spring dispatcher filter).
-   */
-  private Boolean hasRegisteredAuthorizationServlet(ServletContext context) {
-    Map<String, ? extends ServletRegistration> registrations;
-    try {
-      registrations = context.getServletRegistrations();
-    } catch (Throwable e) {
-      return null;
-    }
-    if (registrations == null || registrations.isEmpty()) {
-      return null;
-    }
-    ClassLoader classLoader = getClass().getClassLoader();
-    String selfClassName = getClass().getName();
-    boolean callbackRegistered = false;
-    for (ServletRegistration registration : registrations.values()) {
-      if (registration == null) {
-        continue;
-      }
-      String className = registration.getClassName();
-      if (className == null || className.isEmpty()) {
-        continue;
-      }
-      if (selfClassName.equals(className)) {
-        callbackRegistered = true;
-      }
-      try {
-        Class<?> registeredClass = Class.forName(className, false, classLoader);
-        if (AbstractAuthorizationCodeServlet.class.isAssignableFrom(registeredClass)) {
-          return Boolean.TRUE;
-        }
-      } catch (Throwable ignored) {
-        // Ignore classes that cannot be loaded by this ClassLoader.
-      }
-    }
-    // Only return FALSE when this servlet itself is directly registered; otherwise servlets may be
-    // dispatched through a front-controller filter (e.g., Guice/Spring), where returning null
-    // avoids false-positive warnings.
-    return callbackRegistered ? Boolean.FALSE : null;
   }
 
   /**

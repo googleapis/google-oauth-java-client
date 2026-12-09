@@ -238,13 +238,14 @@ public abstract class AbstractAuthorizationCodeServlet extends HttpServlet {
    * <p>The default implementation stores a SHA-256 hash of {@code state} in an {@code HttpOnly},
    * {@code SameSite=Lax} cookie ({@code __Host-oauth2_state} when {@link
    * HttpServletRequest#isSecure()} is {@code true}, or {@code oauth2_state} otherwise). Hashing
-   * normalizes arbitrary custom state payloads into fixed cookie-safe digests without exposing raw
-   * tokens, {@code SameSite=Lax} allows top-level redirects back from the authorization server
-   * while withholding the cookie on cross-site subrequests and iframes, and a bounded ring of up to
-   * 5 recent hashes allows concurrent login tabs without unbounded cookie growth.
+   * turns any custom state into a fixed cookie-safe value without exposing the raw token. {@code
+   * SameSite=Lax} sends the cookie on the top-level redirect back from the authorization server but
+   * not on cross-site subrequests or iframes. Each call replaces the previous cookie, so if a user
+   * starts several logins in one browser, only the most recent one can complete and older tabs get
+   * HTTP 403.
    *
-   * <p>Subclasses using custom storage (for example, server-side storage or cross-site embedded
-   * {@code <iframe>} flows) can override this method together with {@link
+   * <p>Subclasses that need several concurrent logins per browser, server-side storage, or
+   * cross-site embedded {@code <iframe>} flows can override this method together with {@link
    * AbstractAuthorizationCodeCallbackServlet#isValidState}.
    *
    * @param req HTTP servlet request
@@ -255,6 +256,6 @@ public abstract class AbstractAuthorizationCodeServlet extends HttpServlet {
    */
   protected void saveState(HttpServletRequest req, HttpServletResponse resp, String state)
       throws ServletException, IOException {
-    OAuth2StateCookie.setCookie(req, resp, state);
+    OAuth2StateCookie.save(req, resp, state);
   }
 }
