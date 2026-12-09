@@ -508,6 +508,197 @@ public class AbstractAuthorizationCodeServletStateTest {
       warnings.clear();
       unpaired.init(newServletConfig(Collections.singletonMap("default", "java.lang.Object")));
       assertTrue(warnings.isEmpty());
+
+      // Case 5: Subclass overrides init() without calling super.init() -> still warns.
+      warnings.clear();
+      TestCallbackServlet overridesNoArgInit =
+          new TestCallbackServlet(flow) {
+            @Override
+            public void init() {
+              // Intentionally omits super.init().
+            }
+          };
+      overridesNoArgInit.init(
+          newServletConfig(
+              Collections.singletonMap("cb", overridesNoArgInit.getClass().getName())));
+      assertEquals(1, warnings.size());
+      assertTrue(warnings.get(0).contains("isValidState()"));
+    } finally {
+      logger.removeHandler(handler);
+    }
+  }
+
+  @Test
+  public void testVerifyDropsMalformedEntriesDuplicatesAndCapsRemainingRing() throws Exception {
+    AtomicInteger tokenExchanges = new AtomicInteger();
+    TestCallbackServlet callbackServlet = new TestCallbackServlet(newStubFlow(tokenExchanges));
+    String matchedHash = OAuth2StateCookie.hashState("valid-state");
+    String otherHash = OAuth2StateCookie.hashState("other-tab-state");
+
+    // Malformed trailing entry is dropped and never reflected into Set-Cookie.
+    Cookie malformedCookie =
+        new Cookie(OAuth2StateCookie.HOST_COOKIE_NAME, matchedHash + ".bad; Domain=.evil.com");
+    FakeResponse resp1 = new FakeResponse();
+    callbackServlet.doGet(
+        newRequest(
+            CALLBACK_BASE_URL,
+            "code=c1&state=valid-state",
+            true,
+            new Cookie[] {malformedCookie},
+            Collections.singletonMap("state", new String[] {"valid-state"})),
+        resp1.asHttpServletResponse());
+    assertEquals(0, resp1.errorCode);
+    assertEquals(1, resp1.setCookieHeaders.size());
+    assertTrue(resp1.setCookieHeaders.get(0).contains("Max-Age=0"));
+    assertFalse(resp1.setCookieHeaders.get(0).contains("evil.com"));
+
+    // Valid sibling hash survives while malformed segment is stripped.
+    Cookie mixedCookie =
+        new Cookie(
+            OAuth2StateCookie.HOST_COOKIE_NAME,
+            matchedHash + "." + otherHash + ".injected; Path=/evil");
+    FakeResponse resp2 = new FakeResponse();
+    callbackServlet.doGet(
+        newRequest(
+            CALLBACK_BASE_URL,
+            "code=c2&state=valid-state",
+            true,
+            new Cookie[] {mixedCookie},
+            Collections.singletonMap("state", new String[] {"valid-state"})),
+        resp2.asHttpServletResponse());
+    assertEquals(0, resp2.errorCode);
+    assertEquals(otherHash, parseCookie(resp2.setCookieHeaders.get(0)).getValue());
+    assertFalse(resp2.setCookieHeaders.get(0).contains("injected"));
+
+    // Duplicate copies of the matched hash are all removed so replay cannot succeed.
+    Cookie duplicateHashCookie =
+        new Cookie(OAuth2StateCookie.HOST_COOKIE_NAME, matchedHash + "." + matchedHash);
+    FakeResponse resp3 = new FakeResponse();
+    callbackServlet.doGet(
+        newRequest(
+            CALLBACK_BASE_URL,
+            "code=c3&state=valid-state",
+            true,
+            new Cookie[] {duplicateHashCookie},
+            Collections.singletonMap("state", new String[] {"valid-state"})),
+        resp3.asHttpServletResponse());
+    assertEquals(0, resp3.errorCode);
+    assertTrue(resp3.setCookieHeaders.get(0).contains("Max-Age=0"));
+
+    // Oversized cookie with 7 valid hashes is capped to MAX_PENDING_STATES (5) on rewrite.
+    StringBuilder oversized = new StringBuilder(matchedHash);
+    List<String> extraHashes = new ArrayList<String>();
+    for (int i = 0; i < 6; i++) {
+      String hash = OAuth2StateCookie.hashState("extra-tab-" + i);
+      extraHashes.add(hash);
+      oversized.append('.').append(hash);
+    }
+    Cookie oversizedCookie = new Cookie(OAuth2StateCookie.HOST_COOKIE_NAME, oversized.toString());
+    FakeResponse resp4 = new FakeResponse();
+    callbackServlet.doGet(
+        newRequest(
+            CALLBACK_BASE_URL,
+            "code=c4&state=valid-state",
+            true,
+            new Cookie[] {oversizedCookie},
+            Collections.singletonMap("state", new String[] {"valid-state"})),
+        resp4.asHttpServletResponse());
+    assertEquals(0, resp4.errorCode);
+    String[] rewrittenEntries = parseCookie(resp4.setCookieHeaders.get(0)).getValue().split("\\.");
+    assertEquals(OAuth2StateCookie.MAX_PENDING_STATES, rewrittenEntries.length);
+    assertEquals(extraHashes.get(1), rewrittenEntries[0]);
+    assertEquals(extraHashes.get(5), rewrittenEntries[4]);
+    assertEquals(4, tokenExchanges.get());
+  }
+
+  @Test
+  public void testOnAuthorizationWarnsOnShortCustomStateAndHttpsRedirectBehindInsecureRequest()
+      throws Exception {
+    Logger logger = Logger.getLogger(AbstractAuthorizationCodeServlet.class.getName());
+    final List<String> warnings = new ArrayList<String>();
+    Handler handler =
+        new Handler() {
+          @Override
+          public void publish(LogRecord record) {
+            if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
+              warnings.add(record.getMessage());
+            }
+          }
+
+          @Override
+          public void flush() {}
+
+          @Override
+          public void close() {}
+        };
+    logger.addHandler(handler);
+    try {
+      AuthorizationCodeFlow flow = newStubFlow(new AtomicInteger());
+
+      // Short custom state logs warning without leaking the state value itself.
+      TestAuthServlet shortStateServlet =
+          new TestAuthServlet(flow) {
+            @Override
+            protected void onAuthorization(
+                HttpServletRequest req,
+                HttpServletResponse resp,
+                AuthorizationCodeRequestUrl authorizationUrl)
+                throws ServletException, IOException {
+              authorizationUrl.setState("xyz");
+              super.onAuthorization(req, resp, authorizationUrl);
+            }
+          };
+      shortStateServlet.service(
+          newRequest(AUTH_BASE_URL, null, true, null, null),
+          new FakeResponse().asHttpServletResponse());
+      assertEquals(1, warnings.size());
+      assertTrue(warnings.get(0).contains("length 3"));
+      assertFalse(warnings.get(0).contains("xyz"));
+
+      // Strong custom state over HTTPS emits no warning.
+      warnings.clear();
+      TestAuthServlet strongStateServlet =
+          new TestAuthServlet(flow) {
+            @Override
+            protected void onAuthorization(
+                HttpServletRequest req,
+                HttpServletResponse resp,
+                AuthorizationCodeRequestUrl authorizationUrl)
+                throws ServletException, IOException {
+              authorizationUrl.setState("custom-random-state-1234567890abcdef");
+              super.onAuthorization(req, resp, authorizationUrl);
+            }
+          };
+      strongStateServlet.service(
+          newRequest(AUTH_BASE_URL, null, true, null, null),
+          new FakeResponse().asHttpServletResponse());
+      assertTrue(warnings.isEmpty());
+
+      // HTTPS redirect URI with req.isSecure() == false logs proxy warning.
+      warnings.clear();
+      TestAuthServlet proxyServlet = new TestAuthServlet(flow);
+      FakeResponse proxyResp = new FakeResponse();
+      proxyServlet.service(
+          newRequest("http://app.example.com/auth", null, false, null, null),
+          proxyResp.asHttpServletResponse());
+      assertEquals(1, warnings.size());
+      assertTrue(warnings.get(0).contains("isSecure()"));
+      assertTrue(
+          proxyResp.setCookieHeaders.get(0).startsWith(OAuth2StateCookie.PLAIN_COOKIE_NAME + "="));
+
+      // Plain HTTP redirect URI (e.g. localhost) with req.isSecure() == false emits no warning.
+      warnings.clear();
+      TestAuthServlet localHttpServlet =
+          new TestAuthServlet(flow) {
+            @Override
+            protected String getRedirectUri(HttpServletRequest req) {
+              return "http://localhost:8080/oauth2callback";
+            }
+          };
+      localHttpServlet.service(
+          newRequest("http://localhost:8080/auth", null, false, null, null),
+          new FakeResponse().asHttpServletResponse());
+      assertTrue(warnings.isEmpty());
     } finally {
       logger.removeHandler(handler);
     }
@@ -586,7 +777,7 @@ public class AbstractAuthorizationCodeServletStateTest {
   private static ServletConfig newServletConfig(final Map<String, String> servletClassNames) {
     final Map<String, Object> registrations = new HashMap<String, Object>();
     for (Map.Entry<String, String> entry : servletClassNames.entrySet()) {
-      registrations.put(entry.getKey(), new FakeServletRegistration(entry.getValue()));
+      registrations.put(entry.getKey(), new PrivateServletRegistration(entry.getValue()));
     }
     final ServletContext context =
         (ServletContext)
@@ -632,14 +823,23 @@ public class AbstractAuthorizationCodeServletStateTest {
     Map<String, ?> getServletRegistrations();
   }
 
-  /** Minimal registration stub exposing {@code getClassName()} for reflective inspection. */
-  public static final class FakeServletRegistration {
+  /** Simulates the Servlet 3.0+ {@code Registration#getClassName()} public interface. */
+  public interface Servlet30Registration {
+    String getClassName();
+  }
+
+  /**
+   * Non-public registration implementation (analogous to Jetty's protected {@code
+   * ServletHolder.Registration}) verifying reflective lookup resolves the public interface method.
+   */
+  private static final class PrivateServletRegistration implements Servlet30Registration {
     private final String className;
 
-    FakeServletRegistration(String className) {
+    PrivateServletRegistration(String className) {
       this.className = className;
     }
 
+    @Override
     public String getClassName() {
       return className;
     }

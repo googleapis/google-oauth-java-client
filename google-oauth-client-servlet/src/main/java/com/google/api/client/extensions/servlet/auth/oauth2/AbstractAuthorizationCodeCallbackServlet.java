@@ -20,10 +20,12 @@ import com.google.api.client.auth.oauth2.Credential;
 import com.google.api.client.auth.oauth2.TokenResponse;
 import java.io.IOException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.Map;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Logger;
+import javax.servlet.ServletConfig;
 import javax.servlet.ServletContext;
 import javax.servlet.ServletException;
 import javax.servlet.http.HttpServlet;
@@ -44,10 +46,11 @@ import javax.servlet.http.HttpServletResponse;
  *
  * <p>By default, {@link #doGet} validates the OAuth 2.0 {@code state} parameter via {@link
  * #isValidState} against the cookie set by {@link AbstractAuthorizationCodeServlet#saveState}
- * before handling errors, exchanging the authorization code, or storing credentials. Applications
- * that extend only {@link AbstractAuthorizationCodeCallbackServlet} without using {@link
- * AbstractAuthorizationCodeServlet} must override {@link #isValidState} to validate their own
- * {@code state} parameter.
+ * before handling errors, exchanging the authorization code, or storing credentials, preventing
+ * cross-site callback forgery (OAuth 2.0 Login CSRF). Because {@link #doGet} is {@code final},
+ * subclasses that initiate authorization outside {@link AbstractAuthorizationCodeServlet} or store
+ * state server-side should override {@link #isValidState} (and optionally {@link #onInvalidState})
+ * rather than bypassing {@link #doGet}.
  *
  * <p>Sample usage:
  *
@@ -114,8 +117,10 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
   private AuthorizationCodeFlow flow;
 
   @Override
-  public void init() throws ServletException {
-    super.init();
+  public void init(ServletConfig config) throws ServletException {
+    // Override init(ServletConfig) rather than no-arg init() because subclasses commonly override
+    // init() without calling super.init(), whereas servlet containers always call this method.
+    super.init(config);
     warnIfPotentiallyUnpaired();
   }
 
@@ -127,8 +132,8 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
       buf.append('?').append(req.getQueryString());
     }
     AuthorizationCodeResponseUrl responseUrl = new AuthorizationCodeResponseUrl(buf.toString());
-    // Validate the OAuth 2.0 state parameter before handling errors, exchanging the authorization
-    // code, or storing credentials.
+    // Reject forged or unverified callbacks before invoking onError, exchanging the authorization
+    // code, or storing credentials under the current user's account.
     if (!isValidState(req, resp, responseUrl)) {
       onInvalidState(req, resp, responseUrl);
       return;
@@ -195,8 +200,9 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
   /**
    * Handles a callback whose {@code state} parameter failed {@link #isValidState}.
    *
-   * <p>The default implementation sends HTTP {@code 403 Forbidden} if the response has not already
-   * been committed.
+   * <p>The default implementation sends HTTP {@code 403 Forbidden} (indicating failed CSRF
+   * authorization verification, distinct from HTTP {@code 400 Bad Request} for a missing code) if
+   * the response has not already been committed by a custom {@link #isValidState} override.
    *
    * @param req HTTP servlet request
    * @param resp HTTP servlet response
@@ -207,6 +213,8 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
   protected void onInvalidState(
       HttpServletRequest req, HttpServletResponse resp, AuthorizationCodeResponseUrl responseUrl)
       throws ServletException, IOException {
+    // Guard against IllegalStateException if a subclass already redirected or wrote an error in
+    // isValidState().
     if (!resp.isCommitted()) {
       resp.sendError(HttpServletResponse.SC_FORBIDDEN, "Invalid state parameter");
     }
@@ -220,30 +228,34 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
    * <p>This check is purely diagnostic and never relaxes {@link #doGet} enforcement.
    */
   private void warnIfPotentiallyUnpaired() {
-    if (overridesIsValidState()) {
-      return;
-    }
-    ServletContext context;
     try {
-      context = getServletContext();
-    } catch (RuntimeException e) {
-      // Servlet was initialized without a ServletConfig (for example, in unit tests).
-      return;
-    }
-    if (context == null) {
-      return;
-    }
-    if (Boolean.FALSE.equals(hasRegisteredAuthorizationServlet(context))) {
-      LOGGER.warning(
-          "AbstractAuthorizationCodeCallbackServlet validates the OAuth 2.0 state parameter by"
-              + " default using a cookie set by AbstractAuthorizationCodeServlet, but no"
-              + " AbstractAuthorizationCodeServlet registration was detected and isValidState()"
-              + " is not overridden. If your application initiates OAuth authorization outside"
-              + " AbstractAuthorizationCodeServlet, override isValidState() to validate your"
-              + " state parameter. Otherwise, callbacks will be rejected with HTTP 403.");
+      if (overridesIsValidState()) {
+        return;
+      }
+      ServletContext context = getServletContext();
+      if (context == null) {
+        return;
+      }
+      if (Boolean.FALSE.equals(hasRegisteredAuthorizationServlet(context))) {
+        LOGGER.warning(
+            "AbstractAuthorizationCodeCallbackServlet validates the OAuth 2.0 state parameter by"
+                + " default using a cookie set by AbstractAuthorizationCodeServlet, but no"
+                + " AbstractAuthorizationCodeServlet registration was detected and isValidState()"
+                + " is not overridden. If your application initiates OAuth authorization outside"
+                + " AbstractAuthorizationCodeServlet, override isValidState() to validate your"
+                + " state parameter. Otherwise, callbacks will be rejected with HTTP 403.");
+      }
+    } catch (Throwable ignored) {
+      // Purely diagnostic; never fail servlet initialization (for example, when initialized
+      // without a ServletConfig in unit tests or under a restrictive SecurityManager).
     }
   }
 
+  /**
+   * Walks the subclass hierarchy up to (but excluding) {@link
+   * AbstractAuthorizationCodeCallbackServlet} so intermediate base classes overriding {@link
+   * #isValidState} are recognized without matching this class's default implementation.
+   */
   private boolean overridesIsValidState() {
     Class<?> clazz = getClass();
     while (clazz != null && clazz != AbstractAuthorizationCodeCallbackServlet.class) {
@@ -273,7 +285,10 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
   private Boolean hasRegisteredAuthorizationServlet(ServletContext context) {
     Object registrationsObj;
     try {
-      Method getRegistrations = context.getClass().getMethod("getServletRegistrations");
+      Method getRegistrations = findPublicMethod(context.getClass(), "getServletRegistrations");
+      if (getRegistrations == null) {
+        return null;
+      }
       registrationsObj = getRegistrations.invoke(context);
     } catch (Throwable e) {
       return null;
@@ -294,7 +309,11 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
       }
       String className;
       try {
-        Object nameObj = registration.getClass().getMethod("getClassName").invoke(registration);
+        Method getClassName = findPublicMethod(registration.getClass(), "getClassName");
+        if (getClassName == null) {
+          continue;
+        }
+        Object nameObj = getClassName.invoke(registration);
         className = nameObj instanceof String ? (String) nameObj : null;
       } catch (Throwable e) {
         continue;
@@ -314,7 +333,63 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
         // Ignore classes that cannot be loaded by this ClassLoader.
       }
     }
+    // Only return FALSE when this servlet itself is directly registered; otherwise servlets may be
+    // dispatched through a front-controller filter (e.g., Guice/Spring), where returning null
+    // avoids false-positive warnings.
     return callbackRegistered ? Boolean.FALSE : null;
+  }
+
+  private static Method findPublicMethod(Class<?> clazz, String methodName) {
+    // Prefer public interfaces so reflection works when containers return non-public
+    // implementations (for example, Jetty's protected ServletRegistration inner class).
+    for (Class<?> current = clazz; current != null; current = current.getSuperclass()) {
+      for (Class<?> iface : current.getInterfaces()) {
+        Method method = findPublicInterfaceMethod(iface, methodName);
+        if (method != null) {
+          return method;
+        }
+      }
+      if (isPubliclyAccessible(current)) {
+        try {
+          Method method = current.getMethod(methodName);
+          if (isPubliclyAccessible(method.getDeclaringClass())) {
+            return method;
+          }
+        } catch (NoSuchMethodException ignored) {
+          // Continue searching superclasses.
+        }
+      }
+    }
+    return null;
+  }
+
+  private static Method findPublicInterfaceMethod(Class<?> iface, String methodName) {
+    if (isPubliclyAccessible(iface)) {
+      try {
+        Method method = iface.getMethod(methodName);
+        if (isPubliclyAccessible(method.getDeclaringClass())) {
+          return method;
+        }
+      } catch (NoSuchMethodException ignored) {
+        // Continue searching super-interfaces.
+      }
+    }
+    for (Class<?> superIface : iface.getInterfaces()) {
+      Method method = findPublicInterfaceMethod(superIface, methodName);
+      if (method != null) {
+        return method;
+      }
+    }
+    return null;
+  }
+
+  private static boolean isPubliclyAccessible(Class<?> clazz) {
+    for (Class<?> current = clazz; current != null; current = current.getEnclosingClass()) {
+      if (!Modifier.isPublic(current.getModifiers())) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**

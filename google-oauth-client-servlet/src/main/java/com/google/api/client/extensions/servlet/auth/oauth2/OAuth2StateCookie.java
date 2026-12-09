@@ -32,9 +32,12 @@ import javax.servlet.http.HttpServletResponse;
  * Stateless browser-cookie helper for binding OAuth 2.0 {@code state} parameters between {@link
  * AbstractAuthorizationCodeServlet} and {@link AbstractAuthorizationCodeCallbackServlet}.
  *
- * <p>Stores a bounded FIFO ring of up to {@value #MAX_PENDING_STATES} SHA-256 hashes (dot-delimited
- * URL-safe Base64) in an {@code HttpOnly}, {@code SameSite=Lax} cookie so concurrent login tabs can
- * complete independently while each matched state hash is removed upon verification.
+ * <p>Uses a stateless cookie rather than {@code HttpSession} so multi-instance and serverless
+ * deployments work without sticky sessions. Stores a bounded FIFO ring of up to {@value
+ * #MAX_PENDING_STATES} SHA-256 hashes (dot-delimited URL-safe Base64) in an {@code HttpOnly},
+ * {@code SameSite=Lax} cookie so concurrent login tabs can complete independently while arbitrary
+ * caller-supplied states are normalized into fixed cookie-safe digests and each matched hash is
+ * removed upon verification.
  */
 final class OAuth2StateCookie {
 
@@ -55,6 +58,12 @@ final class OAuth2StateCookie {
 
   /** Expected length of an unpadded URL-safe Base64 SHA-256 digest (32 bytes -> 43 characters). */
   private static final int HASH_LENGTH = 43;
+
+  /**
+   * Minimum recommended length for caller-supplied custom {@code state} values (strings shorter
+   * than 16 characters cannot hold 128 bits of cryptographic entropy).
+   */
+  static final int MIN_CUSTOM_STATE_LENGTH = 16;
 
   /** Maximum number of concurrent in-flight state hashes retained in the cookie value. */
   static final int MAX_PENDING_STATES = 5;
@@ -93,13 +102,14 @@ final class OAuth2StateCookie {
     String newHash = hashState(state);
     String name = cookieName(req);
 
-    // Only carry forward existing hashes when exactly one state cookie is present so duplicated
-    // cookies are never merged into the ring.
+    // Only carry forward existing hashes when exactly one state cookie is present so duplicated or
+    // shadowed cookies are never merged into the ring. Filtering and deduplicating entries ensures
+    // malformed values cannot reach Set-Cookie and repeated hashes cannot evict other login tabs.
     List<String> hashes = new ArrayList<String>();
     CookieLookup lookup = findCookie(req, name);
     if (lookup.matchCount == 1 && lookup.value != null && !lookup.value.isEmpty()) {
       for (String entry : lookup.value.split("\\.")) {
-        if (isValidHashEntry(entry) && !entry.equals(newHash)) {
+        if (isValidHashEntry(entry) && !entry.equals(newHash) && !hashes.contains(entry)) {
           hashes.add(entry);
         }
       }
@@ -148,22 +158,31 @@ final class OAuth2StateCookie {
     String[] entries = lookup.value.split("\\.", -1);
     List<String> remaining = new ArrayList<String>();
     boolean matched = false;
-    // Scan every entry in constant time without short-circuiting.
+    // Scan every entry in constant time without short-circuiting so timing does not leak ring
+    // position. Drop all matching copies (preventing duplicate entries from surviving single-use
+    // consumption) and retain only validated, deduplicated hashes so untrusted or RFC 2109 quoted
+    // cookie bytes can never be reflected into the raw Set-Cookie header.
     for (String entry : entries) {
       if (entry.isEmpty()) {
         continue;
       }
       boolean entryMatches =
           MessageDigest.isEqual(expectedHashBytes, entry.getBytes(StandardCharsets.UTF_8));
-      if (entryMatches && !matched) {
+      if (entryMatches) {
         matched = true;
-      } else {
+      } else if (isValidHashEntry(entry) && !remaining.contains(entry)) {
         remaining.add(entry);
       }
     }
 
     if (!matched) {
       return false;
+    }
+
+    // Cap rewritten entries to MAX_PENDING_STATES so oversized incoming cookies cannot amplify
+    // Set-Cookie header size.
+    while (remaining.size() > MAX_PENDING_STATES) {
+      remaining.remove(0);
     }
 
     if (remaining.isEmpty()) {
@@ -204,6 +223,7 @@ final class OAuth2StateCookie {
         // Use the Charset-name overload for Java 7 binary compatibility.
         key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name());
       } catch (IllegalArgumentException e) {
+        // Fail closed on malformed percent-encoding so parsers cannot disagree on parameter names.
         return true;
       } catch (UnsupportedEncodingException e) {
         throw new AssertionError("UTF-8 must be supported", e);
@@ -252,6 +272,12 @@ final class OAuth2StateCookie {
    * Writes the {@code Set-Cookie} header directly rather than calling {@link
    * HttpServletResponse#addCookie(Cookie)} because Servlet 2.5 {@link Cookie} lacks {@code
    * HttpOnly} and {@code SameSite} attributes.
+   *
+   * <p>Uses {@code Path=/} with no {@code Domain} attribute so auth and callback servlets at
+   * different paths share the cookie and browsers accept the {@code __Host-} prefix on HTTPS,
+   * {@code SameSite=Lax} so top-level IdP redirects include the cookie while cross-site subrequests
+   * and iframes omit it, and both {@code Max-Age=0} and {@code Expires} when clearing for broad
+   * browser compatibility.
    */
   private static void writeCookie(
       HttpServletRequest req,
@@ -274,6 +300,11 @@ final class OAuth2StateCookie {
     resp.addHeader("Set-Cookie", header.toString());
   }
 
+  /**
+   * Validates that {@code entry} is an exact 43-character unpadded URL-safe Base64 SHA-256 digest
+   * ({@code [A-Za-z0-9_-]}), preventing delimiter or attribute injection when rewriting the raw
+   * {@code Set-Cookie} header.
+   */
   private static boolean isValidHashEntry(String entry) {
     if (entry.length() != HASH_LENGTH) {
       return false;

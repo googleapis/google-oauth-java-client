@@ -21,6 +21,7 @@ import com.google.api.client.http.HttpResponseException;
 import java.io.IOException;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.logging.Logger;
 import javax.servlet.ServletException;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
@@ -46,6 +47,11 @@ import javax.servlet.http.HttpServletResponse;
  * <p>Although this implementation is thread-safe, it can only process one request at a time. For a
  * more performance-critical multi-threaded web application, instead use {@link
  * AuthorizationCodeFlow} directly.
+ *
+ * <p>By default, {@link #onAuthorization} binds a cryptographically random OAuth 2.0 {@code state}
+ * parameter to the user's browser via {@link #saveState} before redirecting so {@link
+ * AbstractAuthorizationCodeCallbackServlet} can verify that incoming callbacks correspond to
+ * requests initiated by the same browser.
  *
  * <p>Sample usage:
  *
@@ -91,6 +97,9 @@ import javax.servlet.http.HttpServletResponse;
 public abstract class AbstractAuthorizationCodeServlet extends HttpServlet {
 
   private static final long serialVersionUID = 1L;
+
+  private static final Logger LOGGER =
+      Logger.getLogger(AbstractAuthorizationCodeServlet.class.getName());
 
   /** Lock on the flow and credential. */
   private final Lock lock = new ReentrantLock();
@@ -168,8 +177,11 @@ public abstract class AbstractAuthorizationCodeServlet extends HttpServlet {
    *
    * <p>If {@code authorizationUrl} does not already contain a non-empty {@code state} parameter,
    * this method generates a fresh 256-bit cryptographically random value and sets it on {@code
-   * authorizationUrl}. It then calls {@link #saveState(HttpServletRequest, HttpServletResponse,
-   * String)} before calling {@code resp.sendRedirect(authorizationUrl.build())}.
+   * authorizationUrl}. Existing non-empty {@code state} values set by subclasses are preserved so
+   * callers carrying custom or encrypted payloads continue to work, though values shorter than 16
+   * characters trigger a warning because they cannot hold 128 bits of entropy. It then calls {@link
+   * #saveState(HttpServletRequest, HttpServletResponse, String)} before calling {@code
+   * resp.sendRedirect(authorizationUrl.build())}.
    *
    * <p>Subclasses overriding this method to customize query parameters must call {@code
    * super.onAuthorization(req, resp, authorizationUrl)} (or call {@link #saveState} before
@@ -189,12 +201,33 @@ public abstract class AbstractAuthorizationCodeServlet extends HttpServlet {
       HttpServletResponse resp,
       AuthorizationCodeRequestUrl authorizationUrl)
       throws ServletException, IOException {
-    // Generate a fresh random state token when none was set by a subclass, then persist the final
-    // value before redirecting so the paired callback servlet can validate it.
+    // Preserve caller-supplied state (for example, encrypted return-URL payloads) while generating
+    // a fresh 256-bit token when unset. Persist state before redirecting so the paired callback
+    // servlet can verify the browser initiated this authorization request.
     String state = authorizationUrl.getState();
     if (state == null || state.isEmpty()) {
       state = OAuth2StateCookie.generateState();
       authorizationUrl.setState(state);
+    } else if (state.length() < OAuth2StateCookie.MIN_CUSTOM_STATE_LENGTH) {
+      // Log only the length, never the state value itself, to avoid exposing tokens in logs.
+      LOGGER.warning(
+          "AuthorizationCodeRequestUrl carries a short custom state parameter (length "
+              + state.length()
+              + "). Custom OAuth 2.0 state values must include at least 128 bits of cryptographic"
+              + " randomness and must never be static or predictable.");
+    }
+    // Warn when redirectUri is https:// while isSecure() is false so operators notice an
+    // unconfigured TLS-terminating proxy instead of silently downgrading off __Host- and Secure
+    // cookies (while avoiding false warnings on plain-HTTP localhost development).
+    String redirectUri = authorizationUrl.getRedirectUri();
+    if (!req.isSecure()
+        && redirectUri != null
+        && redirectUri.regionMatches(true, 0, "https://", 0, "https://".length())) {
+      LOGGER.warning(
+          "OAuth 2.0 redirect URI uses https:// while HttpServletRequest.isSecure() is false."
+              + " Falling back to the plain oauth2_state cookie without __Host- or Secure"
+              + " attributes. Behind a TLS-terminating reverse proxy, configure the servlet"
+              + " container so HttpServletRequest.isSecure() returns true.");
     }
     saveState(req, resp, state);
     resp.sendRedirect(authorizationUrl.build());
@@ -206,9 +239,11 @@ public abstract class AbstractAuthorizationCodeServlet extends HttpServlet {
    *
    * <p>The default implementation stores a SHA-256 hash of {@code state} in an {@code HttpOnly},
    * {@code SameSite=Lax} cookie ({@code __Host-oauth2_state} when {@link
-   * HttpServletRequest#isSecure()} is {@code true}, or {@code oauth2_state} otherwise), keeping a
-   * bounded ring of up to 5 recent hashes so concurrent login tabs work without overwriting each
-   * other.
+   * HttpServletRequest#isSecure()} is {@code true}, or {@code oauth2_state} otherwise). Hashing
+   * normalizes arbitrary custom state payloads into fixed cookie-safe digests without exposing raw
+   * tokens, {@code SameSite=Lax} allows top-level redirects back from the authorization server
+   * while withholding the cookie on cross-site subrequests and iframes, and a bounded ring of up to
+   * 5 recent hashes allows concurrent login tabs without unbounded cookie growth.
    *
    * <p>Subclasses using custom storage (for example, server-side storage or cross-site embedded
    * {@code <iframe>} flows) can override this method together with {@link
