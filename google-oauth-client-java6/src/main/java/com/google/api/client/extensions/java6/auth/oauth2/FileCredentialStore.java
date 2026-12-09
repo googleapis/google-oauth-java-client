@@ -144,15 +144,25 @@ public class FileCredentialStore implements CredentialStore {
     }
   }
 
+  /**
+   * Returns whether the filesystem hosting {@code path} supports POSIX file permissions. Checking
+   * the filesystem capability rather than OS names handles non-POSIX mounts (such as FAT32 or
+   * custom {@link java.nio.file.FileSystem} providers) cleanly alongside Windows.
+   */
   private static boolean isPosix(Path path) {
     return path.getFileSystem().supportedFileAttributeViews().contains("posix");
   }
 
+  /**
+   * Validates that an existing path is a regular file and not a symbolic link before modifying
+   * permissions, reading, or writing. Rejecting non-regular files up front prevents stripping the
+   * execute bit from a directory passed as the credential file.
+   */
   private void validateExistingFile(Path path) throws IOException {
+    // Re-check symbolic links (including broken symlinks via Files.isSymbolicLink).
     if (isSymbolicLink(file) || Files.isSymbolicLink(path)) {
       throw new IOException("unable to use a symbolic link: " + file);
     }
-    // Reject directories and other non-regular files before changing permissions or writing.
     if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
       throw new IOException("unable to use a non-regular file: " + file);
     }
@@ -165,8 +175,6 @@ public class FileCredentialStore implements CredentialStore {
    * @return {@code true} if a new file was created, or {@code false} if the path already existed
    */
   private boolean createFileWithOwnerOnlyPermissions(Path path) throws IOException {
-    // Query the filesystem capability rather than checking OS names so non-POSIX mounts (for
-    // example FAT32 or custom FileSystem providers) are handled cleanly alongside Windows.
     try {
       if (isPosix(path)) {
         // Passing POSIX attributes to Files.createFile sets mode 0600 atomically in the open()
@@ -276,8 +284,15 @@ public class FileCredentialStore implements CredentialStore {
     }
   }
 
+  /**
+   * Opens an existing credential file for overwriting without creating a new file.
+   *
+   * <p>Omitting {@link StandardOpenOption#CREATE} ensures {@link #save()} never silently creates a
+   * missing file with default umask permissions. On POSIX filesystems, {@link
+   * LinkOption#NOFOLLOW_LINKS} ensures the open fails if the path was replaced with a symbolic
+   * link; it is omitted on non-POSIX filesystems such as Windows where it is unsupported.
+   */
   private static OutputStream openForWrite(Path path) throws IOException {
-    // Omit CREATE so save() never creates a file with default umask permissions.
     if (isPosix(path)) {
       return Files.newOutputStream(
           path,
@@ -289,11 +304,18 @@ public class FileCredentialStore implements CredentialStore {
         path, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
   }
 
+  /**
+   * Persists the in-memory credentials to disk. If the backing file was deleted externally, it is
+   * recreated with owner-only permissions before writing; symbolic links and non-regular files are
+   * rejected.
+   */
   private void save() throws IOException {
     Path path = file.toPath();
     if (isSymbolicLink(file) || Files.isSymbolicLink(path)) {
       throw new IOException("unable to use a symbolic link: " + file);
     }
+    // Recreate the file atomically with owner-only permissions if it was removed externally, or
+    // validate that the existing path is still a regular file before overwriting it.
     if (!createFileWithOwnerOnlyPermissions(path)) {
       validateExistingFile(path);
     }
