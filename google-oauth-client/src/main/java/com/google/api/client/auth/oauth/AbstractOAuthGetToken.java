@@ -64,6 +64,7 @@ public abstract class AbstractOAuthGetToken extends GenericUrl {
     HttpRequestFactory requestFactory = transport.createRequestFactory();
     HttpRequest request =
         requestFactory.buildRequest(usePost ? HttpMethods.POST : HttpMethods.GET, this, null);
+    request.setFollowRedirects(false);
     createParameters().intercept(request);
     HttpResponse response = request.execute();
     response.setContentLoggingLimit(0);
