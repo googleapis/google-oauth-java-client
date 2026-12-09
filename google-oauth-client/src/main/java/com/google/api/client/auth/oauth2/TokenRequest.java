@@ -279,6 +279,7 @@ public class TokenRequest extends GenericData {
             new HttpRequestInitializer() {
 
               public void initialize(HttpRequest request) throws IOException {
+                request.setFollowRedirects(false);
                 if (requestInitializer != null) {
                   requestInitializer.initialize(request);
                 }

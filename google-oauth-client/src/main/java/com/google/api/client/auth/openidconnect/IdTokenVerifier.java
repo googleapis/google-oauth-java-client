@@ -19,6 +19,7 @@ import com.google.api.client.http.HttpBackOffUnsuccessfulResponseHandler;
 import com.google.api.client.http.HttpBackOffUnsuccessfulResponseHandler.BackOffRequired;
 import com.google.api.client.http.HttpRequest;
 import com.google.api.client.http.HttpResponse;
+import com.google.api.client.http.HttpStatusCodes;
 import com.google.api.client.http.HttpTransport;
 import com.google.api.client.http.javanet.NetHttpTransport;
 import com.google.api.client.json.GenericJson;
@@ -591,6 +592,7 @@ public class IdTokenVerifier {
             httpTransport
                 .createRequestFactory()
                 .buildGetRequest(new GenericUrl(certificateUrl))
+                .setFollowRedirects(false)
                 .setParser(GsonFactory.getDefaultInstance().createJsonObjectParser());
         request.setNumberOfRetries(DEFAULT_NUMBER_OF_RETRIES);
 
@@ -603,7 +605,13 @@ public class IdTokenVerifier {
 
         request.setUnsuccessfulResponseHandler(
             new HttpBackOffUnsuccessfulResponseHandler(backoff)
-                .setBackOffRequired(BackOffRequired.ALWAYS));
+                .setBackOffRequired(
+                    new BackOffRequired() {
+                      @Override
+                      public boolean isRequired(HttpResponse response) {
+                        return !HttpStatusCodes.isRedirect(response.getStatusCode());
+                      }
+                    }));
 
         HttpResponse response = request.execute();
         jwks = response.parseAs(JsonWebKeySet.class);
