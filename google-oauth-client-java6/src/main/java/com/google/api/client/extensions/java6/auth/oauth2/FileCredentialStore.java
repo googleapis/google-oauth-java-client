@@ -26,11 +26,13 @@ import com.google.api.client.util.store.DataStore;
 import com.google.api.client.util.store.FileDataStoreFactory;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.EnumSet;
@@ -130,11 +132,7 @@ public class FileCredentialStore implements CredentialStore {
     // filesystems this creates a new file with 0600 permissions in one step.
     Path path = file.toPath();
     if (!createFileWithOwnerOnlyPermissions(path)) {
-      // File already existed. Re-check symbolic links (including broken symlinks via
-      // Files.isSymbolicLink) in case a symlink appeared before createFile ran.
-      if (isSymbolicLink(file) || Files.isSymbolicLink(path)) {
-        throw new IOException("unable to use a symbolic link: " + file);
-      }
+      validateExistingFile(path);
       // Restrict pre-existing files (for example, created by older versions with broader
       // permissions) to owner-only before loading credentials from them.
       setExistingFilePermissionsToOwnerOnly(path);
@@ -143,6 +141,20 @@ public class FileCredentialStore implements CredentialStore {
     } else {
       // Initialize the newly created empty file with an empty JSON credential store.
       save();
+    }
+  }
+
+  private static boolean isPosix(Path path) {
+    return path.getFileSystem().supportedFileAttributeViews().contains("posix");
+  }
+
+  private void validateExistingFile(Path path) throws IOException {
+    if (isSymbolicLink(file) || Files.isSymbolicLink(path)) {
+      throw new IOException("unable to use a symbolic link: " + file);
+    }
+    // Reject directories and other non-regular files before changing permissions or writing.
+    if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("unable to use a non-regular file: " + file);
     }
   }
 
@@ -155,9 +167,8 @@ public class FileCredentialStore implements CredentialStore {
   private boolean createFileWithOwnerOnlyPermissions(Path path) throws IOException {
     // Query the filesystem capability rather than checking OS names so non-POSIX mounts (for
     // example FAT32 or custom FileSystem providers) are handled cleanly alongside Windows.
-    boolean isPosix = path.getFileSystem().supportedFileAttributeViews().contains("posix");
     try {
-      if (isPosix) {
+      if (isPosix(path)) {
         // Passing POSIX attributes to Files.createFile sets mode 0600 atomically in the open()
         // call, avoiding a window where the new file inherits the broader default umask.
         Files.createFile(path, PosixFilePermissions.asFileAttribute(OWNER_READ_WRITE));
@@ -171,7 +182,7 @@ public class FileCredentialStore implements CredentialStore {
       return true;
     } catch (FileAlreadyExistsException e) {
       // Files.createFile fails atomically when the path already exists (including symlinks),
-      // signaling the constructor to validate and load the existing file instead.
+      // signaling the caller to validate the existing path instead.
       return false;
     }
   }
@@ -181,7 +192,7 @@ public class FileCredentialStore implements CredentialStore {
    * falls back to legacy {@link File} permission methods on non-POSIX filesystems.
    */
   private void setExistingFilePermissionsToOwnerOnly(Path path) throws IOException {
-    if (path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+    if (isPosix(path)) {
       Files.setPosixFilePermissions(path, OWNER_READ_WRITE);
     } else {
       setLegacyOwnerOnlyPermissions(path.toFile());
@@ -265,14 +276,34 @@ public class FileCredentialStore implements CredentialStore {
     }
   }
 
+  private static OutputStream openForWrite(Path path) throws IOException {
+    // Omit CREATE so save() never creates a file with default umask permissions.
+    if (isPosix(path)) {
+      return Files.newOutputStream(
+          path,
+          StandardOpenOption.WRITE,
+          StandardOpenOption.TRUNCATE_EXISTING,
+          LinkOption.NOFOLLOW_LINKS);
+    }
+    return Files.newOutputStream(
+        path, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+  }
+
   private void save() throws IOException {
-    FileOutputStream fos = new FileOutputStream(file);
+    Path path = file.toPath();
+    if (isSymbolicLink(file) || Files.isSymbolicLink(path)) {
+      throw new IOException("unable to use a symbolic link: " + file);
+    }
+    if (!createFileWithOwnerOnlyPermissions(path)) {
+      validateExistingFile(path);
+    }
+    OutputStream os = openForWrite(path);
     try {
-      JsonGenerator generator = jsonFactory.createJsonGenerator(fos, Charsets.UTF_8);
+      JsonGenerator generator = jsonFactory.createJsonGenerator(os, Charsets.UTF_8);
       generator.serialize(credentials);
       generator.close();
     } finally {
-      fos.close();
+      os.close();
     }
   }
 

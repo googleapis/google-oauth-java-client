@@ -180,6 +180,72 @@ public class FileCredentialStoreTest extends TestCase {
     }
   }
 
+  public void testDirectoryRejectedWithoutModifyingPermissions() throws Exception {
+    File dir = Files.createTempDir();
+    dir.deleteOnExit();
+    boolean isPosix = FileSystems.getDefault().supportedFileAttributeViews().contains("posix");
+    Set<PosixFilePermission> originalPermissions = PosixFilePermissions.fromString("rwxr-xr-x");
+    if (isPosix) {
+      java.nio.file.Files.setPosixFilePermissions(dir.toPath(), originalPermissions);
+    }
+
+    try {
+      new FileCredentialStore(dir, JSON_FACTORY);
+      fail("expected IOException for directory");
+    } catch (IOException expected) {
+      // expected
+    }
+
+    if (isPosix) {
+      assertEquals(originalPermissions, java.nio.file.Files.getPosixFilePermissions(dir.toPath()));
+    }
+  }
+
+  public void testSaveRecreatesDeletedFileWithOwnerOnlyPermissions() throws Exception {
+    File tempDir = Files.createTempDir();
+    tempDir.deleteOnExit();
+    File file = new File(tempDir, "recreated-credentials.json");
+    file.deleteOnExit();
+    FileCredentialStore store = new FileCredentialStore(file, JSON_FACTORY);
+
+    assertTrue(file.delete());
+    store.store(USER_ID, createCredential());
+
+    if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      assertEquals(
+          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+          java.nio.file.Files.getPosixFilePermissions(file.toPath()));
+    }
+    FileCredentialStore reloaded = new FileCredentialStore(file, JSON_FACTORY);
+    Credential actual = createEmptyCredential();
+    assertTrue(reloaded.load(USER_ID, actual));
+    assertEquals(ACCESS_TOKEN, actual.getAccessToken());
+  }
+
+  public void testSaveRejectsReplacedSymbolicLink() throws Exception {
+    if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      return;
+    }
+    File tempDir = Files.createTempDir();
+    tempDir.deleteOnExit();
+    File file = new File(tempDir, "credentials.json");
+    file.deleteOnExit();
+    FileCredentialStore store = new FileCredentialStore(file, JSON_FACTORY);
+
+    File target = File.createTempFile("target", null);
+    target.deleteOnExit();
+    assertTrue(file.delete());
+    java.nio.file.Files.createSymbolicLink(file.toPath(), target.toPath());
+
+    try {
+      store.store(USER_ID, createCredential());
+      fail("expected IOException when credential file is replaced by a symbolic link");
+    } catch (IOException expected) {
+      // expected
+    }
+    assertEquals(0L, target.length());
+  }
+
   private Credential createCredential() {
     Credential access =
         new Credential.Builder(BearerToken.queryParameterAccessMethod())
