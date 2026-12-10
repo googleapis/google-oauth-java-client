@@ -38,6 +38,14 @@ import java.util.concurrent.locks.ReentrantLock;
  * {@link #onSuccess} will be called. Similarly, if the end-user grants authorization, they will be
  * redirected to this servlet and {@link #onError} will be called.
  *
+ * <p>By default, {@link #doGet} validates the OAuth 2.0 {@code state} parameter via {@link
+ * #isValidState} against the cookie set by {@link AbstractAuthorizationCodeServlet#saveState}
+ * before handling errors, exchanging the authorization code, or storing credentials, preventing
+ * cross-site callback forgery (OAuth 2.0 Login CSRF). Because {@link #doGet} is {@code final},
+ * subclasses that initiate authorization outside {@link AbstractAuthorizationCodeServlet} or store
+ * state server-side should override {@link #isValidState} (and optionally {@link #onInvalidState})
+ * rather than bypassing {@link #doGet}.
+ *
  * <p>Sample usage:
  *
  * <pre>{@code
@@ -106,6 +114,12 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
       buf.append('?').append(req.getQueryString());
     }
     AuthorizationCodeResponseUrl responseUrl = new AuthorizationCodeResponseUrl(buf.toString());
+    // Reject forged or unverified callbacks before invoking onError, exchanging the authorization
+    // code, or storing credentials under the current user's account.
+    if (!isValidState(req, resp, responseUrl)) {
+      onInvalidState(req, resp, responseUrl);
+      return;
+    }
     String code = responseUrl.getCode();
     if (responseUrl.getError() != null) {
       onError(req, resp, responseUrl);
@@ -126,6 +140,83 @@ public abstract class AbstractAuthorizationCodeCallbackServlet extends HttpServl
       } finally {
         lock.unlock();
       }
+    }
+  }
+
+  /**
+   * Validates the OAuth 2.0 {@code state} parameter on the callback request before handling errors,
+   * exchanging the authorization code, or storing credentials.
+   *
+   * <p>The default implementation checks {@link AuthorizationCodeResponseUrl#getState()} against
+   * the {@code HttpOnly}, {@code SameSite=Lax} cookie set by {@link
+   * AbstractAuthorizationCodeServlet#saveState} ({@code __Host-oauth2_state} when {@link
+   * HttpServletRequest#isSecure()} is {@code true}, or {@code oauth2_state} otherwise). It rejects
+   * duplicate {@code state} query parameters and duplicate state cookies, and clears the cookie on
+   * a match. The cookie expires 15 minutes after the login starts, and only the most recently
+   * started login in a browser can complete.
+   *
+   * <p>Applications that start authorization outside {@link AbstractAuthorizationCodeServlet} must
+   * override this method. Otherwise, every callback is rejected with HTTP 403. For example, if the
+   * application stored its own random state in the session when it started the login:
+   *
+   * <pre>{@code
+   * protected boolean isValidState(HttpServletRequest req, HttpServletResponse resp,
+   *     AuthorizationCodeResponseUrl responseUrl) {
+   *   HttpSession session = req.getSession(false);
+   *   if (session == null) {
+   *     return false;
+   *   }
+   *   Object expected = session.getAttribute("oauth2_state");
+   *   session.removeAttribute("oauth2_state");
+   *   return expected != null && expected.equals(responseUrl.getState());
+   * }
+   * }</pre>
+   *
+   * <p>Returning {@code true} restores the behavior from before {@code state} validation was added.
+   * This is not recommended because it lets an attacker link their own account to the user's
+   * session.
+   *
+   * <p>Applications running behind a TLS-terminating reverse proxy should configure the servlet
+   * container so {@link HttpServletRequest#isSecure()} returns {@code true} (for example, via
+   * Tomcat's {@code RemoteIpValve} or Jetty's {@code ForwardedRequestCustomizer}) to enable the
+   * {@code __Host-} prefix and {@code Secure} cookie attribute. Applications that need several
+   * concurrent logins per browser, server-enforced expiry, or cross-site embedded {@code <iframe>}
+   * support should override {@link AbstractAuthorizationCodeServlet#saveState} and this method with
+   * server-side storage.
+   *
+   * @param req HTTP servlet request
+   * @param resp HTTP servlet response
+   * @param responseUrl parsed authorization code callback URL
+   * @return {@code true} if the {@code state} parameter is valid and the callback may proceed
+   * @throws ServletException servlet exception
+   * @throws IOException I/O exception
+   */
+  protected boolean isValidState(
+      HttpServletRequest req, HttpServletResponse resp, AuthorizationCodeResponseUrl responseUrl)
+      throws ServletException, IOException {
+    return OAuth2StateCookie.consume(req, resp, responseUrl.getState());
+  }
+
+  /**
+   * Handles a callback whose {@code state} parameter failed {@link #isValidState}.
+   *
+   * <p>The default implementation sends HTTP {@code 403 Forbidden} (indicating failed CSRF
+   * authorization verification, distinct from HTTP {@code 400 Bad Request} for a missing code) if
+   * the response has not already been committed by a custom {@link #isValidState} override.
+   *
+   * @param req HTTP servlet request
+   * @param resp HTTP servlet response
+   * @param responseUrl parsed authorization code callback URL
+   * @throws ServletException servlet exception
+   * @throws IOException I/O exception
+   */
+  protected void onInvalidState(
+      HttpServletRequest req, HttpServletResponse resp, AuthorizationCodeResponseUrl responseUrl)
+      throws ServletException, IOException {
+    // Guard against IllegalStateException if a subclass already redirected or wrote an error in
+    // isValidState().
+    if (!resp.isCommitted()) {
+      resp.sendError(HttpServletResponse.SC_FORBIDDEN, "Invalid state parameter");
     }
   }
 
