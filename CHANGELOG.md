@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.40.0](https://github.com/googleapis/google-oauth-java-client/compare/v1.39.0...v1.40.0) (2026-12-10)
+
+
+### Features
+
+* Next release from main branch is 1.40.0 ([#1166](https://github.com/googleapis/google-oauth-java-client/issues/1166)) ([6551dfb](https://github.com/googleapis/google-oauth-java-client/commit/6551dfbed4cf4ec474ef3fa437633c49688927f4))
+
+
+### Bug Fixes
+
+* **deps:** Use javax.jdo:jdo2-api 2.3-eb, which has a license in its POM ([#1178](https://github.com/googleapis/google-oauth-java-client/issues/1178)) ([41a5523](https://github.com/googleapis/google-oauth-java-client/commit/41a5523fda7a8667c90e4b8972f32d89dd08dae5))
+* **google-oauth-client:** Disallow automatic HTTP 3xx redirects by default ([#1187](https://github.com/googleapis/google-oauth-java-client/issues/1187)) ([da37333](https://github.com/googleapis/google-oauth-java-client/commit/da37333c6ccaf1bfcf7390b1a371c56822f4da45))
+* **java6,jetty:** Generate and validate OAuth 2.0 state in AuthorizationCodeInstalledApp and LocalServerReceiver ([#1184](https://github.com/googleapis/google-oauth-java-client/issues/1184)) ([6baabd8](https://github.com/googleapis/google-oauth-java-client/commit/6baabd8a925fedeb99fe9e0f3241c3f97aae632d))
+* **java6:** Create FileCredentialStore files with owner-only permissions on POSIX ([#1183](https://github.com/googleapis/google-oauth-java-client/issues/1183)) ([0ec2855](https://github.com/googleapis/google-oauth-java-client/commit/0ec28555de19d8946a959dc51aeb6e4bd3b00d6f))
+* **jetty:** Bind LocalServerReceiver to configured address instead of wildcard ([#1182](https://github.com/googleapis/google-oauth-java-client/issues/1182)) ([b15e41f](https://github.com/googleapis/google-oauth-java-client/commit/b15e41f05321299a209396a329749ec1348723f2))
+* **servlet:** Generate and validate OAuth 2.0 state in authorization code servlets ([#1185](https://github.com/googleapis/google-oauth-java-client/issues/1185)) ([da59a01](https://github.com/googleapis/google-oauth-java-client/commit/da59a01af6e8d9ed049b5ac18d7ae3d395392f09))
+* Update renovate config check to use npx ([#1173](https://github.com/googleapis/google-oauth-java-client/issues/1173)) ([5a7f92b](https://github.com/googleapis/google-oauth-java-client/commit/5a7f92b00c361f2a58e3c8aefa0f3adac4091696))
+
+
+### Dependencies
+
+* Maven-gpg-plugin 3.2.7 ([#1164](https://github.com/googleapis/google-oauth-java-client/issues/1164)) ([e771f81](https://github.com/googleapis/google-oauth-java-client/commit/e771f812900b03c37f50c2ec6376998a178ee8c3))
+
 ## [1.39.0](https://github.com/googleapis/google-oauth-java-client/compare/v1.38.0...v1.39.0) (2025-03-03)
 
 
