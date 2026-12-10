@@ -19,6 +19,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import com.google.common.io.CharStreams;
 import java.io.IOException;
@@ -388,6 +389,234 @@ public class LocalServerReceiverTest {
       verifyDefaultLandingPage();
     } finally {
       receiver.stop();
+    }
+  }
+
+  @Test
+  public void testWaitForCodeWithValidState() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      String localEndpoint = receiver.getRedirectUri();
+      sendLoginResult(localEndpoint, "?code=some-authorization-code&state=expected-state");
+      assertEquals("some-authorization-code", receiver.waitForCode("expected-state"));
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testWaitForCodeWithUrlEncodedParameters() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      String localEndpoint = receiver.getRedirectUri();
+      sendLoginResult(localEndpoint, "?code=abc%3D%3D&state=part1%26part2%3Dval%2B1");
+      assertEquals("abc==", receiver.waitForCode("part1&part2=val+1"));
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testWaitForCodeRejectsMissingState() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      String localEndpoint = receiver.getRedirectUri();
+      sendLoginResult(localEndpoint, "?code=some-authorization-code");
+      try {
+        receiver.waitForCode("expected-state");
+        fail("Expected IOException for missing state");
+      } catch (IOException expected) {
+        assertTrue(expected.getMessage().contains("Invalid OAuth 2.0 state parameter"));
+      }
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testWaitForCodeRejectsMismatchedState() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      String localEndpoint = receiver.getRedirectUri();
+      sendLoginResult(localEndpoint, "?code=some-authorization-code&state=wrong-state");
+      try {
+        receiver.waitForCode("expected-state");
+        fail("Expected IOException for mismatched state");
+      } catch (IOException expected) {
+        assertTrue(expected.getMessage().contains("Invalid OAuth 2.0 state parameter"));
+      }
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testWaitForCodeRejectsNullOrEmptyExpectedStateWithoutBlocking() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      receiver.getRedirectUri();
+      try {
+        receiver.waitForCode(null);
+        fail("Expected IOException for null expectedState");
+      } catch (IOException expected) {
+        assertTrue(expected.getMessage().contains("Invalid OAuth 2.0 state parameter"));
+      }
+      try {
+        receiver.waitForCode("");
+        fail("Expected IOException for empty expectedState");
+      } catch (IOException expected) {
+        assertTrue(expected.getMessage().contains("Invalid OAuth 2.0 state parameter"));
+      }
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testWaitForCodeRejectsSpoofedErrorWithInvalidState() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      String localEndpoint = receiver.getRedirectUri();
+      sendLoginResult(localEndpoint, "?error=spoofed-error-message&state=wrong-state");
+      try {
+        receiver.waitForCode("expected-state");
+        fail("Expected IOException for invalid state on error callback");
+      } catch (IOException expected) {
+        assertTrue(expected.getMessage().contains("Invalid OAuth 2.0 state parameter"));
+        assertFalse(expected.getMessage().contains("spoofed-error-message"));
+      }
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testWaitForCodePropagatesErrorWhenStateMatches() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      String localEndpoint = receiver.getRedirectUri();
+      sendLoginResult(localEndpoint, "?error=access_denied&state=expected-state");
+      try {
+        receiver.waitForCode("expected-state");
+        fail("Expected IOException for OAuth error");
+      } catch (IOException expected) {
+        assertTrue(expected.getMessage().contains("access_denied"));
+      }
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testWaitForCodeRejectsEmptyCodeWithValidState() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      String localEndpoint = receiver.getRedirectUri();
+      sendLoginResult(localEndpoint, "?code=&state=expected-state");
+      try {
+        receiver.waitForCode("expected-state");
+        fail("Expected IOException for empty authorization code");
+      } catch (IOException expected) {
+        assertTrue(expected.getMessage().contains("Missing authorization code"));
+      }
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testWaitForCodeWithStateReportsStopCleanly() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      receiver.getRedirectUri();
+      receiver.stop();
+      try {
+        receiver.waitForCode("expected-state");
+        fail("Expected IOException when stopped before callback");
+      } catch (IOException expected) {
+        assertTrue(expected.getMessage().contains("Verification code receiver stopped"));
+      }
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testSecondRequestCannotOverwriteLatchedCallback() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      String localEndpoint = receiver.getRedirectUri();
+      sendLoginResult(localEndpoint, "?code=first-code&state=wrong-state");
+      sendLoginResult(localEndpoint, "?code=second-code&state=expected-state");
+      try {
+        receiver.waitForCode("expected-state");
+        fail("Expected first latched callback with invalid state to be rejected");
+      } catch (IOException expected) {
+        assertTrue(expected.getMessage().contains("Invalid OAuth 2.0 state parameter"));
+      }
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testNonCallbackAndMalformedRequestsAreIgnoredBeforeRealCallback() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      String localEndpoint = receiver.getRedirectUri();
+
+      assertEquals(405, sendRawRequest("POST", localEndpoint + "?code=bad&state=bad"));
+      assertEquals(400, sendRawRequest("GET", localEndpoint + "?code=bad&state=%ZZ"));
+      assertEquals(400, sendRawRequest("GET", localEndpoint + "?code=bad&state=one&state=two"));
+      assertEquals(
+          400, sendRawRequest("GET", localEndpoint + "?code=one&code=two&state=expected-state"));
+      assertEquals(200, sendRawRequest("GET", localEndpoint));
+      assertEquals(404, sendRawRequest("GET", localEndpoint + "/favicon.ico"));
+
+      sendLoginResult(localEndpoint, "?code=real-code&state=expected-state");
+      assertEquals("real-code", receiver.waitForCode("expected-state"));
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  @Test
+  public void testReceiverCanBeReusedAcrossMultipleAuthorizations() throws IOException {
+    LocalServerReceiver receiver = new LocalServerReceiver();
+    try {
+      // First authorization flow succeeds with state-1.
+      String firstEndpoint = receiver.getRedirectUri();
+      sendLoginResult(firstEndpoint, "?code=code-1&state=state-1");
+      assertEquals("code-1", receiver.waitForCode("state-1"));
+      receiver.stop();
+
+      // Second authorization flow is stopped before any callback arrives (leaving an unconsumed
+      // stop permit if not drained on reuse).
+      receiver.getRedirectUri();
+      receiver.stop();
+
+      // Third authorization flow resets state and permits cleanly and succeeds with state-3.
+      String thirdEndpoint = receiver.getRedirectUri();
+      sendLoginResult(thirdEndpoint, "?code=code-3&state=state-3");
+      assertEquals("code-3", receiver.waitForCode("state-3"));
+    } finally {
+      receiver.stop();
+    }
+  }
+
+  private int sendRawRequest(String method, String urlString) throws IOException {
+    HttpURLConnection connection = null;
+    try {
+      URL url = new URL(urlString);
+      connection = (HttpURLConnection) url.openConnection();
+      connection.setRequestMethod(method);
+      connection.setConnectTimeout(2000 /* ms */);
+      connection.setReadTimeout(2000 /* ms */);
+      return connection.getResponseCode();
+    } finally {
+      if (connection != null) {
+        connection.disconnect();
+      }
     }
   }
 
