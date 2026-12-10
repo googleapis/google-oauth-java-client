@@ -257,6 +257,10 @@ public final class LocalServerReceiver implements StateAwareVerificationCodeRece
    * code} so unauthenticated requests with a missing or mismatched {@code state} cannot inject
    * spoofed error messages or authorization codes.
    *
+   * <p>Only the first request to the callback path that carries a {@code code} or {@code error}
+   * parameter is used. Later requests are ignored, so if that first callback has a missing or
+   * mismatched {@code state}, this method throws and the caller must start a new authorization.
+   *
    * @param expectedState non-null, non-empty expected OAuth 2.0 {@code state} parameter value
    * @return authorization code received from the authorization server
    * @throws IOException if {@code expectedState} is null or empty, the receiver is stopped before a

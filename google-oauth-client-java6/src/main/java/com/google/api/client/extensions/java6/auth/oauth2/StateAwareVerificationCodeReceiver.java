@@ -34,6 +34,8 @@ import java.io.IOException;
  * no-argument {@link #waitForCode()} without {@code state} validation.
  *
  * <p>Implementation should be thread-safe.
+ *
+ * @since 1.40.0
  */
 public interface StateAwareVerificationCodeReceiver extends VerificationCodeReceiver {
 
