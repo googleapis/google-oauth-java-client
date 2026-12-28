@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v3
       - uses: actions/setup-java@v3
         with:
-          java-version: 21
+          java-version: 27
           distribution: temurin
       - name: "Set jvm system property environment variable for surefire plugin (unit tests)"
         # Maven surefire plugin (unit tests) allows us to specify JVM to run the tests.
@@ -73,7 +73,7 @@ jobs:
         shell: bash
       - uses: actions/setup-java@v3
         with:
-          java-version: 8
+          java-version: 27
           distribution: temurin
       - run: .kokoro/build.sh
         env:
